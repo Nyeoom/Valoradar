@@ -27,7 +27,7 @@ valoradar/
 
 ## Quick start
 
-Download `Valoradar.exe` from the repository's **Releases** page and run it, or build it yourself (see below). It is statically linked (only Windows system DLLs are imported), so the single executable is all you need.
+Download [**Valoradar.exe**](https://github.com/Nyeoom/valoradar/releases/latest) from the Releases page and run it, or build it yourself (see below). It is statically linked (only Windows system DLLs are imported), so the single executable is all you need.
 
 On launch it loads `%APPDATA%\Valoradar\settings.json` (created on first exit), starts capturing the system default output device, and centers the transparent compass on the primary monitor so the arcs surround the game crosshair.
 
