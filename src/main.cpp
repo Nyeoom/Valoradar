@@ -287,7 +287,7 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE, LPSTR, int) {
     int winX = work.left + (workW - winW) / 2;
     int winY = work.top + (workH - winH) / 2;
 
-    HWND hwnd = CreateWindowExW(0, L"SoundRadarMain", L"Sound Radar", WS_OVERLAPPEDWINDOW,
+    HWND hwnd = CreateWindowExW(0, L"SoundRadarMain", L"Valoradar", WS_OVERLAPPEDWINDOW,
                                 winX, winY, winW, winH, nullptr, nullptr, instance, nullptr);
     if (!hwnd) {
         Gdiplus::GdiplusShutdown(gdipToken);

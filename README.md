@@ -1,4 +1,4 @@
-# Sound Radar
+# Valoradar
 
 A native Windows directional sound radar for Valorant. It captures what your game plays through your speakers or headset, works out **which direction** each notable sound comes from, and shows it as a Fortnite-style compass of fading sound arcs around your crosshair — fully transparent, click-through, and drawn on top of the game — plus a live preview and full control panel in a regular desktop window.
 
@@ -18,18 +18,18 @@ valoradar/
     dsp.h / .cpp  FFT analyzer, direction finding, onsets, classification, heat
     radar.h / .cpp  radar drawing (ImGui preview + GDI+ overlay share one look)
     overlay.h / .cpp  transparent, topmost, click-through layered window
-    config.h / .cpp  JSON settings and presets in %APPDATA%\SoundRadar
+    config.h / .cpp  JSON settings and presets in %APPDATA%\Valoradar
     json.h / .cpp  small dependency-free JSON reader/writer
     common.h      Settings, events, snapshot types
   third_party/imgui  vendored Dear ImGui 1.90.9 (core + win32 + dx11)
-  build/            CMake output (SoundRadar.exe); not tracked
+  build/            CMake output (Valoradar.exe); not tracked
 ```
 
 ## Quick start
 
-Download `SoundRadar.exe` from the repository's **Releases** page and run it, or build it yourself (see below). It is statically linked (only Windows system DLLs are imported), so the single executable is all you need.
+Download `Valoradar.exe` from the repository's **Releases** page and run it, or build it yourself (see below). It is statically linked (only Windows system DLLs are imported), so the single executable is all you need.
 
-On launch it loads `%APPDATA%\SoundRadar\settings.json` (created on first exit), starts capturing the system default output device, and centers the transparent compass on the primary monitor so the arcs surround the game crosshair.
+On launch it loads `%APPDATA%\Valoradar\settings.json` (created on first exit), starts capturing the system default output device, and centers the transparent compass on the primary monitor so the arcs surround the game crosshair.
 
 - **Header**: live/idle status, Start/Stop capture, **Demo** (synthesised indicators to try the radar without audio), **Overlay** toggle, Save settings.
 - **Left panel**: live radar preview, indicator count, peak level, total events, source format.
@@ -117,7 +117,7 @@ Every class can be disabled (its indicators are dropped) or recoloured in **Dete
 - Refresh rate 30 / 60 / 120 FPS.
 
 **Presets & persistence**
-- Save, load and delete named presets (`%APPDATA%\SoundRadar\presets\<name>.json`).
+- Save, load and delete named presets (`%APPDATA%\Valoradar\presets\<name>.json`).
 - Settings auto-save on exit and on demand; Reload settings; Reset everything; Open config folder.
 
 **Demo mode**
@@ -145,14 +145,14 @@ cmake --build build
 
 > MinGW note: put the toolchain at a path **without spaces** (e.g. `C:\mingw64`). The GNU linker fails on object paths containing spaces such as `...\Default Project\...`. MSVC does not have this restriction.
 
-The result is `build\SoundRadar.exe` (or `build\Release\SoundRadar.exe` for the MSVC generator). MinGW builds are linked with `-static -static-libgcc -static-libstdc++`.
+The result is `build\Valoradar.exe` (or `build\Release\Valoradar.exe` for the MSVC generator). MinGW builds are linked with `-static -static-libgcc -static-libstdc++`.
 
 ## Files
 
 | Path | Purpose |
 | --- | --- |
-| `%APPDATA%\SoundRadar\settings.json` | All settings; written on exit and with Save settings |
-| `%APPDATA%\SoundRadar\presets\*.json` | Named presets |
+| `%APPDATA%\Valoradar\settings.json` | All settings; written on exit and with Save settings |
+| `%APPDATA%\Valoradar\presets\*.json` | Named presets |
 
 ## How it works
 

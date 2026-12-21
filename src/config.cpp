@@ -20,9 +20,9 @@ std::filesystem::path appDataRoot() {
     wchar_t buffer[MAX_PATH * 2];
     DWORD n = GetEnvironmentVariableW(L"APPDATA", buffer, static_cast<DWORD>(std::size(buffer)));
     if (n > 0 && n < std::size(buffer)) {
-        return std::filesystem::path(std::wstring(buffer, n)) / L"SoundRadar";
+        return std::filesystem::path(std::wstring(buffer, n)) / L"Valoradar";
     }
-    return std::filesystem::current_path() / L"SoundRadarData";
+    return std::filesystem::current_path() / L"ValoradarData";
 }
 
 double getNumber(const json::Value& obj, const char* key, double fallback) {

@@ -194,7 +194,7 @@ void drawPreview(App& app, float height) {
 void drawHeader(App& app) {
     Settings& s = app.settings;
     ImGui::PushFont(g_title);
-    ImGui::TextColored(kAccent, "SOUND RADAR");
+    ImGui::TextColored(kAccent, "VALORADAR");
     ImGui::PopFont();
     ImGui::SameLine();
     ImGui::TextDisabled("VALORANT AUDIO VECTOR");
@@ -217,7 +217,7 @@ void drawHeader(App& app) {
     hint("Show the click-through radar over your game.");
     ImGui::SameLine();
     if (ImGui::Button("Save settings")) saveSettingsNow(app);
-    hint("Writes to %APPDATA%\\SoundRadar\\settings.json (Ctrl+S)");
+    hint("Writes to %APPDATA%\\Valoradar\\settings.json (Ctrl+S)");
 
     if (!app.statusError.empty()) {
         ImGui::TextColored(kRed, "%s", app.statusError.c_str());
@@ -820,12 +820,12 @@ void drawPresetsTab(App& app) {
         app.statusMessage = "Defaults restored.";
         app.statusError.clear();
     }
-    ImGui::TextDisabled("Presets live in %%APPDATA%%\\SoundRadar\\presets. Settings save on exit.");
+    ImGui::TextDisabled("Presets live in %%APPDATA%%\\Valoradar\\presets. Settings save on exit.");
 }
 
 void drawAboutTab(App&) {
     ImGui::PushFont(g_title);
-    ImGui::TextColored(kAccent, "SOUND RADAR");
+    ImGui::TextColored(kAccent, "VALORADAR");
     ImGui::PopFont();
     ImGui::TextDisabled("Real-time directional audio overlay for Windows. Version 1.0.0.");
 

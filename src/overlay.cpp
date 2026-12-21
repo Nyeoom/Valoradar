@@ -67,7 +67,7 @@ bool Overlay::create(HINSTANCE instance, Settings* settings) {
     DWORD exStyle = WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE;
     if (settings && settings->clickThrough) exStyle |= WS_EX_TRANSPARENT;
 
-    hwnd_ = CreateWindowExW(exStyle, L"SoundRadarOverlay", L"Sound Radar", WS_POPUP,
+    hwnd_ = CreateWindowExW(exStyle, L"SoundRadarOverlay", L"Valoradar", WS_POPUP,
                             0, 0, 200, 200, nullptr, nullptr, instance, this);
     if (!hwnd_) return false;
 

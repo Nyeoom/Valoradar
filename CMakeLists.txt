@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(SoundRadar VERSION 1.0.0 LANGUAGES CXX)
+project(Valoradar VERSION 1.0.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -7,7 +7,7 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 
 set(IMGUI_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/imgui")
 
-add_executable(SoundRadar WIN32
+add_executable(Valoradar WIN32
     src/main.cpp
     src/audio.cpp
     src/dsp.cpp
@@ -24,19 +24,19 @@ add_executable(SoundRadar WIN32
     ${IMGUI_DIR}/backends/imgui_impl_dx11.cpp
 )
 
-target_include_directories(SoundRadar PRIVATE
+target_include_directories(Valoradar PRIVATE
     src
     ${IMGUI_DIR}
     ${IMGUI_DIR}/backends
 )
 
-target_compile_definitions(SoundRadar PRIVATE
+target_compile_definitions(Valoradar PRIVATE
     WIN32_LEAN_AND_MEAN
     NOMINMAX
     _WIN32_WINNT=0x0A00
 )
 
-target_link_libraries(SoundRadar PRIVATE
+target_link_libraries(Valoradar PRIVATE
     d3d11
     dxgi
     d3dcompiler
@@ -49,11 +49,11 @@ target_link_libraries(SoundRadar PRIVATE
 )
 
 if(MINGW)
-    target_link_options(SoundRadar PRIVATE -static -static-libgcc -static-libstdc++)
+    target_link_options(Valoradar PRIVATE -static -static-libgcc -static-libstdc++)
 endif()
 
 if(MSVC)
-    target_compile_options(SoundRadar PRIVATE /W4 /permissive-)
+    target_compile_options(Valoradar PRIVATE /W4 /permissive-)
 else()
-    target_compile_options(SoundRadar PRIVATE -Wall -Wextra)
+    target_compile_options(Valoradar PRIVATE -Wall -Wextra)
 endif()
