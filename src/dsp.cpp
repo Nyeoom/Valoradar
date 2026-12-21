@@ -1,0 +1,558 @@
+#include "dsp.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <windows.h>
+#include <mmreg.h>
+
+namespace {
+
+constexpr int kFftSize = 2048;
+constexpr int kHop = 512;
+constexpr int kHalf = kFftSize / 2;
+constexpr double kPi = 3.14159265358979323846;
+
+// Band edges in Hz; six bands need seven edges.
+constexpr float kBandEdges[kBandCount + 1] = { 20.0f, 120.0f, 400.0f, 1500.0f, 4000.0f, 10000.0f, 20000.0f };
+
+float clampf(float v, float lo, float hi) {
+    return std::clamp(v, lo, hi);
+}
+
+float normDeg(float deg) {
+    float a = std::fmod(deg, 360.0f);
+    if (a < 0.0f) a += 360.0f;
+    return a;
+}
+
+float angleDelta(float a, float b) {
+    float d = std::fabs(normDeg(a) - normDeg(b));
+    return d > 180.0f ? 360.0f - d : d;
+}
+
+float speakerAngle(uint32_t flag) {
+    switch (flag) {
+        case SPEAKER_FRONT_LEFT: return 315.0f;
+        case SPEAKER_FRONT_RIGHT: return 45.0f;
+        case SPEAKER_FRONT_CENTER: return 0.0f;
+        case SPEAKER_LOW_FREQUENCY: return -1.0f;
+        case SPEAKER_BACK_LEFT: return 225.0f;
+        case SPEAKER_BACK_RIGHT: return 135.0f;
+        case SPEAKER_FRONT_LEFT_OF_CENTER: return 300.0f;
+        case SPEAKER_FRONT_RIGHT_OF_CENTER: return 60.0f;
+        case SPEAKER_BACK_CENTER: return 180.0f;
+        case SPEAKER_SIDE_LEFT: return 270.0f;
+        case SPEAKER_SIDE_RIGHT: return 90.0f;
+        default: return -1.0f;
+    }
+}
+
+void buildChannelMap(int channels, uint32_t mask, std::array<float, kMaxChannels>& angles,
+                     std::array<bool, kMaxChannels>& valid) {
+    angles.fill(0.0f);
+    valid.fill(false);
+
+    if (mask != 0) {
+        int ch = 0;
+        for (int bit = 0; bit < 32 && ch < channels; ++bit) {
+            uint32_t flag = 1u << bit;
+            if (!(mask & flag)) continue;
+            float angle = speakerAngle(flag);
+            if (angle >= 0.0f) {
+                angles[ch] = angle;
+                valid[ch] = true;
+            }
+            ++ch;
+        }
+        return;
+    }
+
+    // No channel mask: assume the standard WASAPI speaker order for the count.
+    if (channels == 1) {
+        angles[0] = 0.0f;
+        valid[0] = true;
+    } else if (channels == 2) {
+        angles[0] = 315.0f;
+        angles[1] = 45.0f;
+        valid[0] = valid[1] = true;
+    } else if (channels == 4) {
+        const float a[4] = { 315.0f, 45.0f, 225.0f, 135.0f };
+        for (int i = 0; i < 4; ++i) { angles[i] = a[i]; valid[i] = true; }
+    } else if (channels == 6) {
+        const float a[6] = { 315.0f, 45.0f, 0.0f, -1.0f, 225.0f, 135.0f };
+        for (int i = 0; i < 6; ++i) { angles[i] = a[i]; valid[i] = a[i] >= 0.0f; }
+    } else if (channels == 8) {
+        const float a[8] = { 315.0f, 45.0f, 0.0f, -1.0f, 225.0f, 135.0f, 270.0f, 90.0f };
+        for (int i = 0; i < 8; ++i) { angles[i] = a[i]; valid[i] = a[i] >= 0.0f; }
+    }
+}
+
+} // namespace
+
+Fft::Fft(int n) : n_(n) {
+    reversed_.resize(static_cast<size_t>(n_));
+    int bits = 0;
+    while ((1 << bits) < n_) ++bits;
+    for (int i = 0; i < n_; ++i) {
+        int r = 0;
+        for (int b = 0; b < bits; ++b) {
+            if (i & (1 << b)) r |= 1 << (bits - 1 - b);
+        }
+        reversed_[static_cast<size_t>(i)] = r;
+    }
+    cosTable_.resize(static_cast<size_t>(n_ / 2));
+    sinTable_.resize(static_cast<size_t>(n_ / 2));
+    for (int i = 0; i < n_ / 2; ++i) {
+        double phase = 2.0 * kPi * static_cast<double>(i) / static_cast<double>(n_);
+        cosTable_[static_cast<size_t>(i)] = static_cast<float>(std::cos(phase));
+        sinTable_[static_cast<size_t>(i)] = static_cast<float>(std::sin(phase));
+    }
+}
+
+void Fft::transform(float* re, float* im) const {
+    for (int i = 0; i < n_; ++i) {
+        int j = reversed_[static_cast<size_t>(i)];
+        if (j > i) {
+            std::swap(re[i], re[j]);
+            std::swap(im[i], im[j]);
+        }
+    }
+    for (int len = 2; len <= n_; len <<= 1) {
+        const int half = len >> 1;
+        const int step = n_ / len;
+        for (int base = 0; base < n_; base += len) {
+            for (int j = 0; j < half; ++j) {
+                const float wr = cosTable_[static_cast<size_t>(j * step)];
+                const float wi = -sinTable_[static_cast<size_t>(j * step)];
+                const int a = base + j;
+                const int b = a + half;
+                const float tr = re[b] * wr - im[b] * wi;
+                const float ti = re[b] * wi + im[b] * wr;
+                re[b] = re[a] - tr;
+                im[b] = im[a] - ti;
+                re[a] += tr;
+                im[a] += ti;
+            }
+        }
+    }
+}
+
+Analyzer::Analyzer() : fft_(kFftSize) {
+    window_.resize(kFftSize);
+    for (int i = 0; i < kFftSize; ++i) {
+        window_[static_cast<size_t>(i)] =
+            0.5f - 0.5f * std::cos(2.0f * static_cast<float>(kPi) * static_cast<float>(i) /
+                                   static_cast<float>(kFftSize - 1));
+    }
+    reset();
+}
+
+void Analyzer::reset() {
+    pending_.clear();
+    pendingFrames_ = 0;
+    bandDb_.fill(-100.0f);
+    prevBandDb_.fill(-100.0f);
+    baselineDb_.fill(-90.0f);
+    lastOnset_.fill(-10.0);
+    bandAngle_.fill(0.0f);
+    bandValid_.fill(false);
+    channelAngle_.fill(0.0f);
+    channelValid_.fill(false);
+    for (auto& p : power_) p.fill(0.0f);
+    snap_ = RadarSnapshot{};
+    snap_.sampleRate = sampleRate_;
+    snap_.channels = channels_;
+    snap_.multichannel = multi_;
+    lastNow_ = 0.0;
+    lastDemo_ = -10.0;
+}
+
+void Analyzer::configure(int sampleRate, int channels, uint32_t channelMask) {
+    sampleRate_ = std::max(8000, sampleRate);
+    channels_ = std::clamp(channels, 1, kMaxChannels);
+    channelMask_ = channelMask;
+    multi_ = channels_ >= 4 && mode_ != ChannelMode::Stereo;
+    buildChannelMap(channels_, channelMask_, channelAngle_, channelValid_);
+    reset();
+}
+
+void Analyzer::setMode(ChannelMode mode) {
+    if (mode == mode_) return;
+    mode_ = mode;
+    const bool wantMulti = channels_ >= 4 && mode != ChannelMode::Stereo;
+    if (wantMulti != multi_) {
+        multi_ = wantMulti;
+        bandValid_.fill(false);
+        snap_.multichannel = multi_;
+    }
+}
+
+void Analyzer::decayHeat(double dt) {
+    float factor = static_cast<float>(std::pow(0.5, std::max(0.0, dt) / 0.40));
+    for (float& h : snap_.heat) h *= factor;
+}
+
+void Analyzer::prune(double now, const Settings& settings) {
+    auto& events = snap_.events;
+    const float life = std::max(0.2f, settings.lifetime);
+    events.erase(std::remove_if(events.begin(), events.end(),
+                                [&](const SoundEvent& e) { return now - e.born > life; }),
+                 events.end());
+    while (static_cast<int>(events.size()) > settings.maxEvents) {
+        events.erase(events.begin());
+    }
+}
+
+void Analyzer::synthesize(const Settings& settings, double now) {
+    const float interval = 0.55f + static_cast<float>(demoSeed_ % 700) / 1000.0f;
+    demoSeed_ = demoSeed_ * 1664525u + 1013904223u;
+    if (now - lastDemo_ < interval) return;
+    lastDemo_ = now;
+
+    SoundEvent e;
+    e.angleDeg = static_cast<float>(demoSeed_ % 3600) / 10.0f;
+    e.uncertaintyDeg = 12.0f;
+    e.intensity = 0.45f + static_cast<float>((demoSeed_ >> 8) % 55) / 100.0f;
+    e.loudnessDb = -34.0f + static_cast<float>((demoSeed_ >> 12) % 18);
+    e.cls = static_cast<SoundClass>((demoSeed_ >> 16) % static_cast<uint32_t>(SoundClass::Count));
+    e.born = now;
+    e.stereo = false;
+
+    bool merged = false;
+    for (auto& existing : snap_.events) {
+        if (now - existing.born < 0.12 && angleDelta(existing.angleDeg, e.angleDeg) < 20.0f) {
+            existing.born = now;
+            existing.intensity = std::max(existing.intensity, e.intensity);
+            existing.loudnessDb = std::max(existing.loudnessDb, e.loudnessDb);
+            merged = true;
+            break;
+        }
+    }
+    if (!merged) {
+        snap_.events.push_back(e);
+        snap_.totalEvents++;
+    }
+
+    int bin = static_cast<int>(e.angleDeg / (360.0f / kHeatBins)) % kHeatBins;
+    snap_.heat[static_cast<size_t>(bin)] = std::min(1.0f, snap_.heat[static_cast<size_t>(bin)] + 0.8f);
+    int neighbor = (bin + 1) % kHeatBins;
+    snap_.heat[static_cast<size_t>(neighbor)] = std::min(1.0f, snap_.heat[static_cast<size_t>(neighbor)] + 0.35f);
+
+    for (int b = 0; b < kBandCount; ++b) {
+        float wobble = static_cast<float>((demoSeed_ >> (b + 3)) % 100) / 100.0f;
+        snap_.bandLevel[static_cast<size_t>(b)] = 0.25f + 0.6f * wobble;
+    }
+    for (int c = 0; c < kMaxChannels; ++c) {
+        snap_.channelLevel[static_cast<size_t>(c)] = c < channels_
+            ? 0.15f + 0.7f * static_cast<float>((demoSeed_ >> (c + 5)) % 100) / 100.0f
+            : 0.0f;
+    }
+    for (int i = 0; i < kSpectrumBins; ++i) {
+        float v = static_cast<float>((demoSeed_ >> (i % 24)) % 100) / 100.0f;
+        snap_.spectrum[static_cast<size_t>(i)] = 0.2f + 0.55f * v;
+    }
+    snap_.peakDb = -24.0f;
+    snap_.sampleRate = sampleRate_;
+    snap_.channels = channels_;
+    snap_.multichannel = multi_;
+    snap_.captureActive = true;
+    prune(now, settings);
+}
+
+void Analyzer::analyzeFrame(const float* interleaved, const Settings& settings, double now) {
+    const float gain = settings.masterGain;
+    std::array<std::array<float, kBandCount>, kMaxChannels> bandPower{};
+    std::array<float, kBandCount> combinedPower{};
+    std::array<float, kMaxChannels> rms{};
+    std::array<float, kFftSize> re{};
+    std::array<float, kFftSize> im{};
+
+    for (int c = 0; c < channels_; ++c) {
+        double sumSq = 0.0;
+        for (int i = 0; i < kFftSize; ++i) {
+            float s = interleaved[static_cast<size_t>(i) * static_cast<size_t>(channels_) + static_cast<size_t>(c)] * gain;
+            sumSq += static_cast<double>(s) * s;
+            re[static_cast<size_t>(i)] = s * window_[static_cast<size_t>(i)];
+            im[static_cast<size_t>(i)] = 0.0f;
+        }
+        rms[static_cast<size_t>(c)] = static_cast<float>(std::sqrt(sumSq / kFftSize));
+        fft_.transform(re.data(), im.data());
+        auto& spec = power_[static_cast<size_t>(c)];
+        for (int k = 0; k < kHalf; ++k) {
+            spec[static_cast<size_t>(k)] =
+                re[static_cast<size_t>(k)] * re[static_cast<size_t>(k)] +
+                im[static_cast<size_t>(k)] * im[static_cast<size_t>(k)];
+        }
+    }
+
+    // Band energies.
+    for (int b = 0; b < kBandCount; ++b) {
+        const int k0 = std::clamp(static_cast<int>(kBandEdges[b] * kFftSize / sampleRate_), 0, kHalf - 1);
+        const int k1 = std::clamp(static_cast<int>(kBandEdges[b + 1] * kFftSize / sampleRate_), k0 + 1, kHalf);
+        const float gainLin = settings.bandGain[b] * settings.bandGain[b];
+        float total = 0.0f;
+        for (int c = 0; c < channels_; ++c) {
+            float sum = 0.0f;
+            const auto& spec = power_[static_cast<size_t>(c)];
+            for (int k = k0; k < k1; ++k) sum += spec[static_cast<size_t>(k)];
+            float p = sum / static_cast<float>(k1 - k0) * gainLin;
+            bandPower[static_cast<size_t>(c)][static_cast<size_t>(b)] = p;
+            total += p;
+        }
+        combinedPower[static_cast<size_t>(b)] = total;
+    }
+
+    float peak = -100.0f;
+    for (int b = 0; b < kBandCount; ++b) {
+        float db = 10.0f * std::log10(combinedPower[static_cast<size_t>(b)] + 1e-12f);
+        bandDb_[static_cast<size_t>(b)] = db;
+        peak = std::max(peak, db);
+
+        if (baselineDb_[static_cast<size_t>(b)] < -95.0f) {
+            baselineDb_[static_cast<size_t>(b)] = db;
+        } else {
+            float diff = db - baselineDb_[static_cast<size_t>(b)];
+            float rate = diff < 4.0f ? 0.08f : 0.0015f;
+            baselineDb_[static_cast<size_t>(b)] += diff * rate;
+        }
+        baselineDb_[static_cast<size_t>(b)] = std::clamp(baselineDb_[static_cast<size_t>(b)], -100.0f, -5.0f);
+
+        // Direction for this band.
+        bool valid = false;
+        float angle = 0.0f;
+        if (channels_ == 1) {
+            angle = 0.0f;
+            valid = true;
+        } else if (multi_) {
+            float x = 0.0f;
+            float y = 0.0f;
+            float weightSum = 0.0f;
+            for (int c = 0; c < channels_; ++c) {
+                if (!channelValid_[static_cast<size_t>(c)]) continue;
+                float w = bandPower[static_cast<size_t>(c)][static_cast<size_t>(b)];
+                if (w <= 0.0f) continue;
+                float rad = channelAngle_[static_cast<size_t>(c)] * static_cast<float>(kPi) / 180.0f;
+                x += std::sin(rad) * w;
+                y += std::cos(rad) * w;
+                weightSum += w;
+            }
+            if (weightSum > 1e-9f) {
+                angle = std::atan2(x, y) * 180.0f / static_cast<float>(kPi);
+                valid = true;
+            }
+        } else if (channels_ >= 2) {
+            // Stereo panning. With more than two channels (forced stereo mode)
+            // every speaker is folded into left, right, or an even center share.
+            float pl = 0.0f;
+            float pr = 0.0f;
+            if (channels_ == 2) {
+                pl = bandPower[0][static_cast<size_t>(b)];
+                pr = bandPower[1][static_cast<size_t>(b)];
+            } else {
+                for (int c = 0; c < channels_; ++c) {
+                    float p = bandPower[static_cast<size_t>(c)][static_cast<size_t>(b)];
+                    if (!channelValid_[static_cast<size_t>(c)]) {
+                        pl += p * 0.5f;
+                        pr += p * 0.5f;
+                        continue;
+                    }
+                    float sx = std::sin(channelAngle_[static_cast<size_t>(c)] * static_cast<float>(kPi) / 180.0f);
+                    if (sx < -0.1f) pl += p;
+                    else if (sx > 0.1f) pr += p;
+                    else { pl += p * 0.5f; pr += p * 0.5f; }
+                }
+            }
+            float pan = (pr - pl) / (pr + pl + 1e-12f);
+            angle = pan * 90.0f;
+            valid = true;
+        }
+
+        if (valid) {
+            if (settings.invertLR) angle = -angle;
+            angle += static_cast<float>(settings.rotateDeg);
+            bandAngle_[static_cast<size_t>(b)] = normDeg(angle);
+        }
+        bandValid_[static_cast<size_t>(b)] = valid;
+    }
+    snap_.peakDb = peak;
+
+    // Onsets: one event per frame, from the strongest band over its floor.
+    int bestBand = -1;
+    float bestScore = 0.0f;
+    for (int b = 0; b < kBandCount; ++b) {
+        if (!settings.bandEnabled[b]) {
+            prevBandDb_[static_cast<size_t>(b)] = bandDb_[static_cast<size_t>(b)];
+            continue;
+        }
+        float db = bandDb_[static_cast<size_t>(b)];
+        float flux = db - prevBandDb_[static_cast<size_t>(b)];
+        float threshold = baselineDb_[static_cast<size_t>(b)] + std::clamp(9.0f / std::max(0.15f, settings.sensitivity), 4.0f, 30.0f);
+        bool hot = db > threshold && db > settings.noiseGateDb && flux > 2.5f;
+        if (hot && now - lastOnset_[static_cast<size_t>(b)] > 0.09) {
+            float score = (db - baselineDb_[static_cast<size_t>(b)]) + flux * 0.35f;
+            if (score > bestScore) {
+                bestScore = score;
+                bestBand = b;
+            }
+        }
+        prevBandDb_[static_cast<size_t>(b)] = db;
+    }
+
+    if (bestBand >= 0) {
+        lastOnset_[static_cast<size_t>(bestBand)] = now;
+        SoundEvent e;
+        e.born = now;
+        e.loudnessDb = bandDb_[static_cast<size_t>(bestBand)];
+        e.stereo = !multi_;
+        e.uncertaintyDeg = multi_ ? 10.0f : 26.0f;
+        if (bandValid_[static_cast<size_t>(bestBand)]) {
+            e.angleDeg = bandAngle_[static_cast<size_t>(bestBand)];
+        } else {
+            e.angleDeg = 0.0f;
+        }
+        float span = std::max(8.0f, bandDb_[static_cast<size_t>(bestBand)] - settings.noiseGateDb);
+        e.intensity = clampf(0.25f + span / 50.0f, 0.25f, 1.0f);
+
+        if (settings.classify) {
+            float lin[kBandCount];
+            float total = 0.0f;
+            for (int b = 0; b < kBandCount; ++b) {
+                lin[b] = std::pow(10.0f, bandDb_[static_cast<size_t>(b)] / 10.0f);
+                total += lin[b];
+            }
+            total += 1e-12f;
+            float low = (lin[0] + lin[1] + lin[2]) / total;
+            float highMid = (lin[3] + lin[4]) / total;
+            float centroid = (lin[0] * 0.0f + lin[1] * 1.0f + lin[2] * 2.0f + lin[3] * 3.0f +
+                              lin[4] * 4.0f + lin[5] * 5.0f) / total;
+            if (highMid > 0.18f && low > 0.18f && peak > settings.noiseGateDb + 14.0f) {
+                e.cls = SoundClass::Gunshot;
+            } else if (centroid >= 3.1f && low < 0.32f) {
+                e.cls = SoundClass::Reload;
+            } else if (centroid >= 2.0f) {
+                e.cls = SoundClass::Ability;
+            } else if (centroid < 1.9f) {
+                e.cls = SoundClass::Footstep;
+            }
+        }
+
+        if (!settings.classEnabled[static_cast<int>(e.cls)]) {
+            // Filtered out by class toggle; do not spawn.
+        } else {
+            bool merged = false;
+            for (auto& existing : snap_.events) {
+                if (now - existing.born < settings.mergeMs / 1000.0 &&
+                    angleDelta(existing.angleDeg, e.angleDeg) < 32.0f) {
+                    existing.angleDeg = normDeg(existing.angleDeg * 0.6f + e.angleDeg * 0.4f);
+                    existing.intensity = std::max(existing.intensity, e.intensity);
+                    existing.loudnessDb = std::max(existing.loudnessDb, e.loudnessDb);
+                    existing.born = now;
+                    existing.cls = e.cls;
+                    merged = true;
+                    break;
+                }
+            }
+            if (!merged) {
+                snap_.events.push_back(e);
+                snap_.totalEvents++;
+            }
+        }
+    }
+
+    // Heat: directional glow, accumulated per band above the gate.
+    for (int b = 0; b < kBandCount; ++b) {
+        if (!bandValid_[static_cast<size_t>(b)]) continue;
+        float db = bandDb_[static_cast<size_t>(b)];
+        if (db <= settings.noiseGateDb) continue;
+        float w = std::pow(10.0f, (db - settings.noiseGateDb) / 20.0f);
+        w = clampf(w * 0.20f * settings.heatStrength, 0.0f, 1.0f);
+        float binF = bandAngle_[static_cast<size_t>(b)] / (360.0f / kHeatBins);
+        int bin = static_cast<int>(std::floor(binF)) % kHeatBins;
+        float frac = binF - std::floor(binF);
+        snap_.heat[static_cast<size_t>(bin)] = std::min(1.0f, snap_.heat[static_cast<size_t>(bin)] + w * (1.0f - frac));
+        int next = (bin + 1) % kHeatBins;
+        snap_.heat[static_cast<size_t>(next)] = std::min(1.0f, snap_.heat[static_cast<size_t>(next)] + w * frac);
+    }
+
+    // Meter and spectrum data for the control window.
+    for (int b = 0; b < kBandCount; ++b) {
+        float db = bandDb_[static_cast<size_t>(b)];
+        snap_.bandLevel[static_cast<size_t>(b)] = clampf((db - settings.noiseGateDb) / 45.0f, 0.0f, 1.0f);
+    }
+    for (int c = 0; c < kMaxChannels; ++c) {
+        snap_.channelLevel[static_cast<size_t>(c)] =
+            c < channels_ ? clampf((20.0f * std::log10(rms[static_cast<size_t>(c)] + 1e-6f) + 60.0f) / 60.0f, 0.0f, 1.0f) : 0.0f;
+    }
+
+    for (int i = 0; i < kSpectrumBins; ++i) {
+        float f0 = 30.0f * std::pow(18000.0f / 30.0f, static_cast<float>(i) / kSpectrumBins);
+        float f1 = 30.0f * std::pow(18000.0f / 30.0f, static_cast<float>(i + 1) / kSpectrumBins);
+        int k0 = std::clamp(static_cast<int>(f0 * kFftSize / sampleRate_), 0, kHalf - 1);
+        int k1 = std::clamp(static_cast<int>(f1 * kFftSize / sampleRate_), k0 + 1, kHalf);
+        float sum = 0.0f;
+        for (int c = 0; c < channels_; ++c) {
+            for (int k = k0; k < k1; ++k) sum += power_[static_cast<size_t>(c)][static_cast<size_t>(k)];
+        }
+        float avg = sum / static_cast<float>((k1 - k0) * channels_);
+        float db = 10.0f * std::log10(avg + 1e-12f);
+        float v = clampf((db + 80.0f) / 80.0f, 0.0f, 1.0f);
+        snap_.spectrum[static_cast<size_t>(i)] =
+            snap_.spectrum[static_cast<size_t>(i)] * 0.65f + v * 0.35f;
+    }
+
+    snap_.sampleRate = sampleRate_;
+    snap_.channels = channels_;
+    snap_.multichannel = multi_;
+    snap_.captureActive = true;
+}
+
+void Analyzer::process(SampleRing& ring, const Settings& settings, double now, bool demo) {
+    double dt = std::clamp(now - lastNow_, 0.0, 0.25);
+    lastNow_ = now;
+    setMode(settings.mode);
+
+    if (demo) {
+        // Demo ignores audio. Keep the live ring drained and forget any
+        // partially buffered frames so leaving demo never replays stale sound.
+        ring.discard();
+        pending_.clear();
+        pendingFrames_ = 0;
+        decayHeat(dt);
+        synthesize(settings, now);
+        prune(now, settings);
+        return;
+    }
+
+    const size_t stride = static_cast<size_t>(channels_);
+    size_t avail = ring.available();
+    if (avail > 0) {
+        size_t oldSamples = pendingFrames_ * stride;
+        pending_.resize(oldSamples + avail);
+        size_t got = ring.read(pending_.data() + oldSamples, avail);
+        pendingFrames_ += got / stride;
+    }
+
+    if (pendingFrames_ > static_cast<size_t>(kFftSize) * 12) {
+        size_t keep = kFftSize;
+        size_t drop = pendingFrames_ - keep;
+        std::memmove(pending_.data(), pending_.data() + drop * stride, keep * stride * sizeof(float));
+        pendingFrames_ = keep;
+    }
+
+    bool processed = false;
+    while (pendingFrames_ >= static_cast<size_t>(kFftSize)) {
+        analyzeFrame(pending_.data(), settings, now);
+        size_t remaining = pendingFrames_ - kHop;
+        if (remaining > 0) {
+            std::memmove(pending_.data(), pending_.data() + static_cast<size_t>(kHop) * stride,
+                         remaining * stride * sizeof(float));
+        }
+        pendingFrames_ = remaining;
+        decayHeat(static_cast<double>(kHop) / static_cast<double>(sampleRate_));
+        processed = true;
+    }
+
+    if (!processed) decayHeat(dt);
+    prune(now, settings);
+}

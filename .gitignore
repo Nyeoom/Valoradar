@@ -1,0 +1,15 @@
+# Build output
+build/
+out/
+*.obj
+*.o
+*.exe
+*.dll
+*.pdb
+*.ilk
+*.exp
+*.lib
+*.log
+*.user
+.vs/
+.vscode/
