@@ -99,9 +99,14 @@ float* classColorMutable(Settings& s, int index) {
         case 0: return s.colFootstep;
         case 1: return s.colGunshot;
         case 2: return s.colReload;
-        case 3: return s.colAbility;
+        case 3: return s.colAbilityType[static_cast<int>(AbilityType::Generic)];
+        case 4: return s.colImpact;
         default: return s.colUnknown;
     }
+}
+
+float* abilityColorMutable(Settings& s, int index) {
+    return s.colAbilityType[std::clamp(index, 0, static_cast<int>(AbilityType::Count) - 1)];
 }
 
 const char* bandName(int b) {
@@ -199,7 +204,7 @@ void drawHeader(App& app) {
     ImGui::SameLine();
     ImGui::TextDisabled("VALORANT AUDIO VECTOR");
     ImGui::SameLine(ImGui::GetWindowWidth() - 74.0f * app.uiScale);
-    ImGui::TextDisabled("v1.0");
+    ImGui::TextDisabled("v1.1");
 
     bool running = app.capture.running();
     ImGui::TextColored(running ? kGreen : kTextDim, running ? "● LIVE" : "● IDLE");
@@ -391,12 +396,63 @@ void drawDetectionTab(App& app) {
     section("SOUND CLASSES");
     for (int i = 0; i < static_cast<int>(SoundClass::Count); ++i) {
         auto cls = static_cast<SoundClass>(i);
-        ImGui::Checkbox(soundClassName(cls), &s.classEnabled[i]);
-        ImGui::SameLine(150.0f * app.uiScale);
+        ImGui::Checkbox((std::string(soundClassName(cls)) + "##classOn" + std::to_string(i)).c_str(),
+                        &s.classEnabled[i]);
+        hint("Show or hide this sound class on the radar and overlay. Colours live in Appearance.");
+        ImGui::SameLine(190.0f * app.uiScale);
         ImGui::ColorEdit4(("##class" + std::to_string(i)).c_str(), classColorMutable(s, i),
                           ImGuiColorEditFlags_NoInputs | ImGuiColorEditFlags_AlphaBar |
                           ImGuiColorEditFlags_AlphaPreviewHalf);
     }
+
+    section("ABILITY SUBCLASSES");
+    const float abW = 210.0f * app.uiScale;
+    const int abCols = std::max(2, static_cast<int>(ImGui::GetContentRegionAvail().x / abW));
+    if (ImGui::BeginTable("##abilitygrid", abCols, ImGuiTableFlags_SizingStretchSame)) {
+        for (int i = 0; i < static_cast<int>(AbilityType::Count); ++i) {
+            ImGui::TableNextColumn();
+            auto a = static_cast<AbilityType>(i);
+            ImGui::Checkbox((std::string(abilityTypeName(a)) + "##ab" + std::to_string(i)).c_str(),
+                            &s.abilityEnabled[i]);
+        }
+        ImGui::EndTable();
+    }
+    if (ImGui::SmallButton("All subclasses")) {
+        for (bool& b : s.abilityEnabled) b = true;
+    }
+    ImGui::SameLine();
+    if (ImGui::SmallButton("Hide all subclasses")) {
+        for (bool& b : s.abilityEnabled) b = false;
+    }
+    ImGui::SameLine();
+    if (ImGui::SmallButton("Default subclasses")) {
+        Settings def;
+        for (int i = 0; i < static_cast<int>(AbilityType::Count); ++i) s.abilityEnabled[i] = def.abilityEnabled[i];
+    }
+    hint("Toggle individual ability subtypes without disabling the Ability class itself. "
+         "Smoke is hidden by default; each subtype also has its own icon and colour.");
+
+    section("ORIGIN ANCHORING");
+    ImGui::Checkbox("Gunshots point at the shooter", &s.gunshotShooterOnly);
+    hint("Muzzle boom lives in the low/mid bands; the high crack and bullet whiz can come from the "
+         "other direction. With this on, the gunshot icon stays on the shooter.");
+    ImGui::BeginDisabled(!s.gunshotShooterOnly);
+    sliderInt("Muzzle bands 0..N", &s.gunshotDirBandMax, 0, 4, "%d", sw);
+    hint("Highest band that contributes to gunshot direction: 0 = sub only, 2 = sub/low/mid (default), "
+         "4 adds highs.");
+    ImGui::EndDisabled();
+    sliderFloat("Impact suppression", &s.impactSuppressMs, 100.0f, 1000.0f, "%.0f ms", sw);
+    hint("Pure high-frequency cues arriving within this window after a gunshot are treated as "
+         "bullet whiz / impact instead of a new sound.");
+    ImGui::Checkbox("Abilities point at the thrower", &s.abilityThrowerAnchor);
+    hint("The first cue of a cast anchors on the thrower. Later effect cues (detonation, landing, "
+         "blinding light) are merged back into that anchor.");
+    ImGui::BeginDisabled(!s.abilityThrowerAnchor);
+    ImGui::Checkbox("Suppress separate effect cues", &s.abilitySuppressEffects);
+    hint("When off, the effect cue is also drawn at its own location as a second indicator.");
+    sliderFloat("Effect chain window", &s.abilityChainMs, 150.0f, 2500.0f, "%.0f ms", sw);
+    hint("How long after the cast cue a matching ability cue still counts as the same cast.");
+    ImGui::EndDisabled();
 
     section("FREQUENCY BANDS");
     if (ImGui::BeginTable("bands", 4, ImGuiTableFlags_SizingStretchProp | ImGuiTableFlags_RowBg)) {
@@ -425,6 +481,7 @@ void drawDetectionTab(App& app) {
 }
 
 void drawAppearanceTab(App& app);
+void drawAntiFlashTab(App& app);
 void drawOverlayTab(App& app);
 void drawPresetsTab(App& app);
 void drawAboutTab(App& app);
@@ -439,6 +496,7 @@ void drawShortcutsPopup(App& app) {
         ImGui::Text("Ctrl + Alt + C    Toggle click-through");
         ImGui::Text("Ctrl + Alt + D    Toggle demo mode");
         ImGui::Text("Ctrl + Alt + O    Focus this window");
+        ImGui::Text("Ctrl + Alt + F    Test the anti-flash warning");
         ImGui::Spacing();
         if (ImGui::Button("Close", ImVec2(120.0f * app.uiScale, 0))) ImGui::CloseCurrentPopup();
         ImGui::EndPopup();
@@ -575,6 +633,7 @@ void draw(App& app) {
         if (ImGui::BeginTabBar("##tabs", ImGuiTabBarFlags_None)) {
             if (ImGui::BeginTabItem("Audio")) { drawAudioTab(app); ImGui::EndTabItem(); }
             if (ImGui::BeginTabItem("Detection")) { drawDetectionTab(app); ImGui::EndTabItem(); }
+            if (ImGui::BeginTabItem("Anti-Flash")) { drawAntiFlashTab(app); ImGui::EndTabItem(); }
             if (ImGui::BeginTabItem("Appearance")) { drawAppearanceTab(app); ImGui::EndTabItem(); }
             if (ImGui::BeginTabItem("Overlay")) { drawOverlayTab(app); ImGui::EndTabItem(); }
             if (ImGui::BeginTabItem("Presets")) { drawPresetsTab(app); ImGui::EndTabItem(); }
@@ -626,6 +685,18 @@ void drawAppearanceTab(App& app) {
     hint("Tick marks on the rim and F/R/B/L cardinal letters.");
     ImGui::Checkbox("Class letters", &s.labels);
     hint("Draw the sound class letter (F, G, R, A) inside each indicator wedge.");
+
+    section("ICONS");
+    ImGui::Checkbox("Sound icons", &s.icons);
+    hint("Fortnite-style glyph on every indicator: footstep, gunshot, reload, and a distinct icon "
+         "per ability subtype (flash, blind, pull, smoke, molly, concuss, reveal, heal, barrier, slow, mobility).");
+    ImGui::BeginDisabled(!s.icons);
+    const char* iconStyles[] = { "Coloured badge + dark glyph", "Glyph only (drop shadow)" };
+    ImGui::SetNextItemWidth(w);
+    ImGui::Combo("Icon style", &s.iconStyle, iconStyles, 2);
+    sliderFloat("Icon size", &s.iconScale, 0.6f, 1.8f, "%.2fx", w);
+    ImGui::EndDisabled();
+
     ImGui::Checkbox("Directional heat", &s.heat);
     hint("Faint glow that lingers in directions where sound was recently detected.");
     ImGui::SameLine();
@@ -645,8 +716,16 @@ void drawAppearanceTab(App& app) {
     ImGui::ColorEdit4("Ring", s.colRing, flags);
     ImGui::ColorEdit4("Accent", s.colAccent, flags);
     for (int i = 0; i < static_cast<int>(SoundClass::Count); ++i) {
-        ImGui::ColorEdit4(soundClassName(static_cast<SoundClass>(i)), classColorMutable(s, i), flags);
+        if (i == static_cast<int>(SoundClass::Ability)) continue; // shaded per subclass below
+        const std::string label = std::string("Class: ") + soundClassName(static_cast<SoundClass>(i));
+        ImGui::ColorEdit4(label.c_str(), classColorMutable(s, i), flags);
     }
+    ImGui::TextDisabled("Ability subclass colors");
+    for (int i = 0; i < static_cast<int>(AbilityType::Count); ++i) {
+        const std::string label = std::string("Ability: ") + abilityTypeName(static_cast<AbilityType>(i));
+        ImGui::ColorEdit4(label.c_str(), abilityColorMutable(s, i), flags);
+    }
+    ImGui::ColorEdit4("Anti-flash warning", s.colAntiFlash, flags);
 
     if (ImGui::Button("Reset appearance")) {
         Settings def;
@@ -659,6 +738,9 @@ void drawAppearanceTab(App& app) {
         s.sweepSpeed = def.sweepSpeed;
         s.ticks = def.ticks;
         s.labels = def.labels;
+        s.icons = def.icons;
+        s.iconStyle = def.iconStyle;
+        s.iconScale = def.iconScale;
         s.heat = def.heat;
         s.heatStrength = def.heatStrength;
         s.invertLR = def.invertLR;
@@ -666,12 +748,64 @@ void drawAppearanceTab(App& app) {
         std::memcpy(s.colFootstep, def.colFootstep, sizeof(s.colFootstep));
         std::memcpy(s.colGunshot, def.colGunshot, sizeof(s.colGunshot));
         std::memcpy(s.colReload, def.colReload, sizeof(s.colReload));
-        std::memcpy(s.colAbility, def.colAbility, sizeof(s.colAbility));
+        std::memcpy(s.colImpact, def.colImpact, sizeof(s.colImpact));
+        for (int i = 0; i < static_cast<int>(AbilityType::Count); ++i) {
+            std::memcpy(abilityColorMutable(s, i), abilityColorMutable(def, i), sizeof(s.colAbilityType[0]));
+        }
+        std::memcpy(s.colAntiFlash, def.colAntiFlash, sizeof(s.colAntiFlash));
         std::memcpy(s.colUnknown, def.colUnknown, sizeof(s.colUnknown));
         std::memcpy(s.colRing, def.colRing, sizeof(s.colRing));
         std::memcpy(s.colAccent, def.colAccent, sizeof(s.colAccent));
         app.statusMessage = "Appearance reset.";
     }
+}
+
+void drawAntiFlashTab(App& app) {
+    Settings& s = app.settings;
+    const float sw = 270.0f * app.uiScale;
+
+    section("PRE-FLASH WARNING");
+    ImGui::TextDisabled("Fires from the sound cue before the flash effect pops, and only when\n"
+                        "the flash would land inside the front cone of your screen.");
+    ImGui::Checkbox("Enable anti-flash warning", &s.antiFlashEnabled);
+    ImGui::BeginDisabled(!s.antiFlashEnabled);
+    ImGui::Checkbox("Include Blind cues", &s.antiFlashIncludeBlind);
+    hint("Also treat cues classified as Blind (not just Flash) as a flash warning.");
+    ImGui::Checkbox("Trigger on the cast cue", &s.antiFlashTriggerOnCast);
+    hint("On: the first cast cue can raise the warning by itself. Off: wait for the follow-up effect cue.");
+    ImGui::Checkbox("Only when the flash is on screen", &s.antiFlashRequireFront);
+    hint("Skip the warning when the flash comes from behind you.");
+    ImGui::BeginDisabled(!s.antiFlashRequireFront);
+    sliderFloat("Front cone", &s.antiFlashConeDeg, 15.0f, 180.0f, "%.0f deg", sw);
+    hint("Half-angle around the centre of your view: 75 deg covers anything within 75 deg of the crosshair.");
+    ImGui::EndDisabled();
+    sliderInt("Lead time", &s.antiFlashLeadMs, 150, 1500, "%d ms", sw);
+    hint("How long the warning stays visible after the cue.");
+    sliderInt("Minimum re-trigger gap", &s.antiFlashMinIntervalMs, 0, 1000, "%d ms", sw);
+    hint("Repeat cues within this gap extend the warning without restarting the banner pulse.");
+    ImGui::Checkbox("Banner and direction dial", &s.antiFlashBanner);
+    ImGui::SameLine();
+    ImGui::Checkbox("Screen edge glow", &s.antiFlashEdge);
+    ImGui::SameLine();
+    ImGui::Checkbox("Pulse", &s.antiFlashPulse);
+    sliderFloat("Warning scale", &s.antiFlashScale, 0.6f, 1.8f, "%.2fx", sw);
+    ImGui::ColorEdit4("Warning color", s.colAntiFlash,
+                      ImGuiColorEditFlags_AlphaBar | ImGuiColorEditFlags_AlphaPreviewHalf);
+    ImGui::EndDisabled();
+
+    section("TEST");
+    if (ImGui::Button("Test warning", ImVec2(150.0f * app.uiScale, 0))) {
+        app.analyzer.testAntiFlash(app.now, 0.0f);
+        app.statusMessage = "Anti-flash test warning fired.";
+        app.statusError.clear();
+    }
+    hint("Shows the warning immediately for its lead time, bypassing the front-cone test. Also Ctrl+Alt+F.");
+    const AntiFlashState& af = app.analyzer.snapshot().antiFlash;
+    ImGui::TextDisabled("State: %s   direction %.0f deg   triggers %u",
+                        af.active ? "ACTIVE" : "idle", af.angleDeg, af.seq);
+    ImGui::Spacing();
+    ImGui::TextDisabled("The overlay draws the warning even when the radar overlay itself is off.\n"
+                        "Stereo cannot resolve front/back, so the cone test needs 7.1 speaker layout and spatial sound off.");
 }
 
 void drawOverlayTab(App& app) {
@@ -827,20 +961,25 @@ void drawAboutTab(App&) {
     ImGui::PushFont(g_title);
     ImGui::TextColored(kAccent, "VALORADAR");
     ImGui::PopFont();
-    ImGui::TextDisabled("Real-time directional audio overlay for Windows. Version 1.0.0.");
+    ImGui::TextDisabled("Real-time directional audio overlay for Windows. Version 1.1.0.");
 
     section("HOW IT WORKS");
     ImGui::BulletText("WASAPI loopback captures the selected render device as float PCM.");
     ImGui::BulletText("2048-point FFT per channel, 512-sample hop (43 ms window, 10.7 ms update).");
     ImGui::BulletText("Per-band energy drives direction: discrete speaker mapping for 5.1/7.1, inter-channel level for stereo.");
     ImGui::BulletText("Adaptive noise floor plus spectral flux triggers one indicator per transient.");
-    ImGui::BulletText("Indicators fade over the configured lifetime; the overlay is a layered, click-through window.");
+    ImGui::BulletText("Classifier labels Footstep, Gunshot, Reload, Ability, Impact and Unknown; each gets a distinct icon.");
+    ImGui::BulletText("Ability subtypes: Flash, Blind, Pull, Smoke, Molly, Concuss, Reveal, Heal, Barrier, Slow, Mobility, Generic.");
+    ImGui::BulletText("Gunshots anchor to the shooter's low/mid muzzle bands; ability casts anchor to the thrower and merge later effect cues.");
+    ImGui::BulletText("Anti-flash warning fires from a flash-like cue inside the front cone and draws a banner, edge glow and direction dial before the effect.");
+    ImGui::BulletText("Indicators fade over the configured lifetime; the overlays are layered, click-through windows.");
     ImGui::BulletText("No injection, no game memory reads, no network traffic.");
 
     section("LIMITS");
     ImGui::BulletText("Stereo mixes resolve left/right and approximate angle, not front/back.");
     ImGui::BulletText("7.1 needs Windows speaker configuration set to 7.1 and spatial sound disabled.");
     ImGui::BulletText("Sound classification is a band-ratio heuristic, not a trained model.");
+    ImGui::BulletText("The anti-flash warning is audio-only and depends on a flash cue being audible before the effect; it is not a screen reader.");
     ImGui::BulletText("Loopback includes every app on the device. Mute music and voice chat.");
     ImGui::BulletText("Exclusive fullscreen games cover the overlay. Use borderless or windowed fullscreen.");
 
@@ -849,6 +988,7 @@ void drawAboutTab(App&) {
     ImGui::Text("Ctrl+Alt+C   toggle click-through");
     ImGui::Text("Ctrl+Alt+D   toggle demo mode");
     ImGui::Text("Ctrl+Alt+O   focus control window");
+    ImGui::Text("Ctrl+Alt+F   test anti-flash warning");
 
     section("BUILD");
     ImGui::PushFont(g_mono);

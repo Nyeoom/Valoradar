@@ -31,6 +31,32 @@ float angleDelta(float a, float b) {
     return d > 180.0f ? 360.0f - d : d;
 }
 
+// Circular mean of the band directions up to maxBand, weighted by each
+// band's linear energy. Bands without a valid direction (mono, LFE, or no
+// geometry) are skipped so silent bands cannot pull the result toward front.
+bool averageBandAngle(const std::array<float, kBandCount>& angles,
+                      const std::array<bool, kBandCount>& valid,
+                      const std::array<float, kBandCount>& levelsDb, int maxBand,
+                      float& outDeg) {
+    float sx = 0.0f;
+    float sy = 0.0f;
+    float weightSum = 0.0f;
+    for (int b = 0; b <= maxBand && b < kBandCount; ++b) {
+        if (!valid[static_cast<size_t>(b)]) continue;
+        const float db = clampf(levelsDb[static_cast<size_t>(b)], -100.0f, 60.0f);
+        const float w = std::pow(10.0f, db / 10.0f);
+        if (!(w > 1e-11f)) continue;
+        float rad = angles[static_cast<size_t>(b)] * static_cast<float>(kPi) / 180.0f;
+        sx += std::sin(rad) * w;
+        sy += std::cos(rad) * w;
+        weightSum += w;
+    }
+    if (weightSum <= 1e-11f) return false;
+    if (std::fabs(sx) < weightSum * 1e-4f && std::fabs(sy) < weightSum * 1e-4f) return false;
+    outDeg = normDeg(std::atan2(sx, sy) * 180.0f / static_cast<float>(kPi));
+    return true;
+}
+
 float speakerAngle(uint32_t flag) {
     switch (flag) {
         case SPEAKER_FRONT_LEFT: return 315.0f;
@@ -160,6 +186,16 @@ void Analyzer::reset() {
     channelAngle_.fill(0.0f);
     channelValid_.fill(false);
     for (auto& p : power_) p.fill(0.0f);
+    lastGunshotTime_ = -10.0;
+    lastGunshotAngle_ = 0.0f;
+    lastGunshotValid_ = false;
+    chains_.clear();
+    nextChainId_ = 1;
+    antiFlash_ = AntiFlashState{};
+    antiFlashSeqTime_ = -10.0;
+    pendingOnset_ = PendingOnset{};
+    demoStep_ = 0;
+    demoPending_ = DemoPending{};
     snap_ = RadarSnapshot{};
     snap_.sampleRate = sampleRate_;
     snap_.channels = channels_;
@@ -173,8 +209,8 @@ void Analyzer::configure(int sampleRate, int channels, uint32_t channelMask) {
     channels_ = std::clamp(channels, 1, kMaxChannels);
     channelMask_ = channelMask;
     multi_ = channels_ >= 4 && mode_ != ChannelMode::Stereo;
+    reset(); // clears the old map, so build the new map afterwards
     buildChannelMap(channels_, channelMask_, channelAngle_, channelValid_);
-    reset();
 }
 
 void Analyzer::setMode(ChannelMode mode) {
@@ -204,59 +240,271 @@ void Analyzer::prune(double now, const Settings& settings) {
     }
 }
 
+namespace demo {
+
+struct Step {
+    SoundClass cls;
+    AbilityType ability;
+    float angle;
+    float effectAngle;
+    bool hasEffect;
+};
+
+// One full tour of the indicator vocabulary. Hidden classes/subtypes are
+// skipped, so smoke and bullet impacts only appear once enabled.
+constexpr Step kSteps[] = {
+    { SoundClass::Footstep, AbilityType::Generic, 300.0f, 0.0f, false },
+    { SoundClass::Gunshot,  AbilityType::Generic, 45.0f, 0.0f, false },
+    { SoundClass::Ability,  AbilityType::Flash, 20.0f, 70.0f, true },
+    { SoundClass::Reload,   AbilityType::Generic, 100.0f, 0.0f, false },
+    { SoundClass::Ability,  AbilityType::Pull, 230.0f, 250.0f, true },
+    { SoundClass::Footstep, AbilityType::Generic, 120.0f, 0.0f, false },
+    { SoundClass::Gunshot,  AbilityType::Generic, 270.0f, 0.0f, false },
+    { SoundClass::Ability,  AbilityType::Blind, 350.0f, 32.0f, true },
+    { SoundClass::Ability,  AbilityType::Molly, 180.0f, 200.0f, true },
+    { SoundClass::Ability,  AbilityType::Concuss, 80.0f, 95.0f, true },
+    { SoundClass::Ability,  AbilityType::Reveal, 330.0f, 345.0f, true },
+    { SoundClass::Ability,  AbilityType::Heal, 210.0f, 0.0f, false },
+    { SoundClass::Ability,  AbilityType::Barrier, 135.0f, 0.0f, false },
+    { SoundClass::Ability,  AbilityType::Slow, 60.0f, 75.0f, true },
+    { SoundClass::Ability,  AbilityType::Mobility, 285.0f, 0.0f, false },
+    { SoundClass::Ability,  AbilityType::Smoke, 160.0f, 175.0f, true },
+    { SoundClass::Ability,  AbilityType::Flash, 190.0f, 160.0f, true }, // behind: no anti-flash warning
+    { SoundClass::Impact,   AbilityType::Generic, 90.0f, 0.0f, false },
+    { SoundClass::Unknown,  AbilityType::Generic, 30.0f, 0.0f, false },
+};
+constexpr int kStepCount = static_cast<int>(sizeof(kSteps) / sizeof(kSteps[0]));
+
+} // namespace demo
+
+bool Analyzer::isFlashLike(AbilityType type, const Settings& settings) const {
+    if (type == AbilityType::Flash) return true;
+    return settings.antiFlashIncludeBlind && type == AbilityType::Blind;
+}
+
+void Analyzer::triggerAntiFlash(float displayAngle, float checkAngle, double now, const Settings& settings) {
+    if (!settings.antiFlashEnabled) return;
+    if (settings.antiFlashRequireFront && angleDelta(checkAngle, 0.0f) > settings.antiFlashConeDeg) return;
+
+    const double until = now + static_cast<double>(settings.antiFlashLeadMs) / 1000.0;
+    const bool wasActive = antiFlash_.active && now <= antiFlash_.until;
+    if (!wasActive) {
+        antiFlash_.start = now;
+        antiFlash_.seq++;
+    } else if ((now - antiFlashSeqTime_) * 1000.0 >= static_cast<double>(settings.antiFlashMinIntervalMs)) {
+        antiFlash_.seq++;
+    }
+    antiFlash_.active = true;
+    antiFlash_.angleDeg = normDeg(displayAngle);
+    antiFlash_.checkAngleDeg = normDeg(checkAngle);
+    antiFlash_.until = std::max(antiFlash_.until, until);
+    antiFlashSeqTime_ = now;
+}
+
+void Analyzer::publishAntiFlash(double now) {
+    if (antiFlash_.active && now > antiFlash_.until) antiFlash_.active = false;
+    snap_.antiFlash = antiFlash_;
+}
+
+void Analyzer::testAntiFlash(double now, float angleDeg) {
+    Settings s = hasSettings_ ? lastSettings_ : Settings{};
+    s.antiFlashEnabled = true;
+    s.antiFlashRequireFront = false;
+    s.antiFlashLeadMs = std::max(s.antiFlashLeadMs, 450);
+    triggerAntiFlash(angleDeg, angleDeg, now, s);
+    publishAntiFlash(now);
+}
+
+SoundEvent* Analyzer::findAnchor(uint32_t chainId) {
+    if (chainId == 0) return nullptr;
+    for (auto& e : snap_.events) {
+        if (e.chainId == chainId && e.cls == SoundClass::Ability) return &e;
+    }
+    return nullptr;
+}
+
+void Analyzer::pruneChains(double now, const Settings& settings) {
+    const double window = static_cast<double>(std::max(0.1f, settings.abilityChainMs)) / 1000.0;
+    chains_.erase(std::remove_if(chains_.begin(), chains_.end(),
+                                 [&](const AbilityChain& c) { return now - c.start > window; }),
+                  chains_.end());
+}
+
+bool Analyzer::spawnOrMerge(const SoundEvent& raw, const Settings& settings, double now) {
+    if (!eventVisible(settings, raw.cls, raw.ability)) return false;
+    for (auto& existing : snap_.events) {
+        if (existing.cls != raw.cls) continue;
+        if (raw.chainId != 0 && existing.chainId != raw.chainId) continue;
+        if (now - existing.born < static_cast<double>(settings.mergeMs) / 1000.0 &&
+            angleDelta(existing.angleDeg, raw.angleDeg) < 32.0f) {
+            existing.angleDeg = normDeg(existing.angleDeg * 0.6f + raw.angleDeg * 0.4f);
+            existing.intensity = std::max(existing.intensity, raw.intensity);
+            existing.loudnessDb = std::max(existing.loudnessDb, raw.loudnessDb);
+            existing.born = now;
+            existing.cls = raw.cls;
+            if (raw.cls == SoundClass::Ability) existing.ability = raw.ability;
+            existing.castAnchor = existing.castAnchor || raw.castAnchor;
+            existing.abilityEffect = existing.abilityEffect || raw.abilityEffect;
+            return false;
+        }
+    }
+    snap_.events.push_back(raw);
+    snap_.totalEvents++;
+    return true;
+}
+
+void Analyzer::refreshAnchor(AbilityChain& chain, const SoundEvent& cue, const Settings& settings, double now) {
+    if (cue.ability != AbilityType::Generic) chain.type = cue.ability;
+    chain.effectSeen = true;
+
+    // The anchor keeps the thrower's angle even though the effect cue arrived
+    // from somewhere else. Only intensity/type/lifetime are refreshed.
+    if (!eventVisible(settings, SoundClass::Ability, chain.type)) {
+        if (findAnchor(chain.id)) {
+            auto& events = snap_.events;
+            events.erase(std::remove_if(events.begin(), events.end(),
+                                        [&](const SoundEvent& x) { return x.chainId == chain.id; }),
+                         events.end());
+        }
+        return;
+    }
+    if (SoundEvent* anchor = findAnchor(chain.id)) {
+        anchor->born = now;
+        anchor->intensity = std::max(anchor->intensity, cue.intensity);
+        anchor->loudnessDb = std::max(anchor->loudnessDb, cue.loudnessDb);
+        anchor->ability = chain.type;
+        anchor->abilityEffect = true;
+    } else {
+        SoundEvent fresh = cue;
+        fresh.angleDeg = chain.angleDeg;
+        fresh.cls = SoundClass::Ability;
+        fresh.ability = chain.type;
+        fresh.castAnchor = true;
+        fresh.abilityEffect = true;
+        fresh.chainId = chain.id;
+        fresh.born = now;
+        fresh.uncertaintyDeg = std::max(cue.uncertaintyDeg, 14.0f);
+        snap_.events.push_back(fresh);
+        snap_.totalEvents++;
+    }
+}
+
+void Analyzer::updateDemoPending(const Settings& settings, double now) {
+    if (!demoPending_.active || now < demoPending_.at) return;
+    const DemoPending pending = demoPending_;
+    demoPending_.active = false;
+    auto it = std::find_if(chains_.begin(), chains_.end(),
+                           [&](const AbilityChain& c) { return c.id == pending.chainId; });
+    if (it == chains_.end()) return;
+
+    SoundEvent cue;
+    cue.born = now;
+    cue.angleDeg = pending.effectAngle;
+    cue.cls = SoundClass::Ability;
+    cue.ability = pending.type;
+    cue.intensity = 0.82f;
+    cue.loudnessDb = -27.0f;
+    cue.uncertaintyDeg = 10.0f;
+    cue.stereo = false;
+    refreshAnchor(*it, cue, settings, now);
+    if (isFlashLike(pending.type, settings)) {
+        triggerAntiFlash(it->angleDeg, pending.effectAngle, now, settings);
+    }
+    if (!settings.abilitySuppressEffects) {
+        SoundEvent extra = cue;
+        extra.abilityEffect = true;
+        spawnOrMerge(extra, settings, now);
+    }
+    const int bin = static_cast<int>(it->angleDeg / (360.0f / kHeatBins)) % kHeatBins;
+    snap_.heat[static_cast<size_t>(bin)] = std::min(1.0f, snap_.heat[static_cast<size_t>(bin)] + 0.5f);
+}
+
 void Analyzer::synthesize(const Settings& settings, double now) {
-    const float interval = 0.55f + static_cast<float>(demoSeed_ % 700) / 1000.0f;
     demoSeed_ = demoSeed_ * 1664525u + 1013904223u;
-    if (now - lastDemo_ < interval) return;
+    const float interval = 0.50f + static_cast<float>(demoSeed_ % 300u) / 1000.0f;
+
+    auto publishMeters = [&]() {
+        for (int b = 0; b < kBandCount; ++b) {
+            float wobble = static_cast<float>((demoSeed_ >> (b + 3)) % 100) / 100.0f;
+            snap_.bandLevel[static_cast<size_t>(b)] = 0.25f + 0.6f * wobble;
+        }
+        for (int c = 0; c < kMaxChannels; ++c) {
+            snap_.channelLevel[static_cast<size_t>(c)] = c < channels_
+                ? 0.15f + 0.7f * static_cast<float>((demoSeed_ >> (c + 5)) % 100) / 100.0f : 0.0f;
+        }
+        for (int i = 0; i < kSpectrumBins; ++i) {
+            float v = static_cast<float>((demoSeed_ >> (i % 24)) % 100) / 100.0f;
+            snap_.spectrum[static_cast<size_t>(i)] = 0.2f + 0.55f * v;
+        }
+        snap_.peakDb = -24.0f;
+        snap_.sampleRate = sampleRate_;
+        snap_.channels = channels_;
+        snap_.multichannel = multi_;
+        snap_.captureActive = true;
+    };
+
+    if (now - lastDemo_ < interval) {
+        publishMeters();
+        return;
+    }
     lastDemo_ = now;
 
-    SoundEvent e;
-    e.angleDeg = static_cast<float>(demoSeed_ % 3600) / 10.0f;
-    e.uncertaintyDeg = 12.0f;
-    e.intensity = 0.45f + static_cast<float>((demoSeed_ >> 8) % 55) / 100.0f;
-    e.loudnessDb = -34.0f + static_cast<float>((demoSeed_ >> 12) % 18);
-    e.cls = static_cast<SoundClass>((demoSeed_ >> 16) % static_cast<uint32_t>(SoundClass::Count));
-    e.born = now;
-    e.stereo = false;
-
-    bool merged = false;
-    for (auto& existing : snap_.events) {
-        if (now - existing.born < 0.12 && angleDelta(existing.angleDeg, e.angleDeg) < 20.0f) {
-            existing.born = now;
-            existing.intensity = std::max(existing.intensity, e.intensity);
-            existing.loudnessDb = std::max(existing.loudnessDb, e.loudnessDb);
-            merged = true;
+    const demo::Step* step = nullptr;
+    for (int tries = 0; tries < demo::kStepCount; ++tries) {
+        const demo::Step& cand = demo::kSteps[demoStep_ % demo::kStepCount];
+        demoStep_++;
+        if (eventVisible(settings, cand.cls, cand.ability)) {
+            step = &cand;
             break;
         }
     }
-    if (!merged) {
-        snap_.events.push_back(e);
-        snap_.totalEvents++;
+    publishMeters();
+    if (!step) return;
+
+    SoundEvent e;
+    e.angleDeg = normDeg(step->angle + static_cast<float>(demoSeed_ % 17u) - 8.0f);
+    if (step->cls == SoundClass::Ability && step->hasEffect) e.angleDeg = step->angle;
+    e.uncertaintyDeg = 12.0f;
+    e.intensity = 0.55f + static_cast<float>((demoSeed_ >> 8) % 45) / 100.0f;
+    e.loudnessDb = -34.0f + static_cast<float>((demoSeed_ >> 12) % 18);
+    e.cls = step->cls;
+    e.ability = step->cls == SoundClass::Ability ? step->ability : AbilityType::Generic;
+    e.born = now;
+    e.stereo = false;
+
+    if (e.cls == SoundClass::Ability && settings.abilityThrowerAnchor) {
+        AbilityChain chain;
+        chain.id = nextChainId_++;
+        chain.start = now;
+        chain.angleDeg = e.angleDeg;
+        chain.type = e.ability;
+        chains_.push_back(chain);
+
+        e.castAnchor = true;
+        e.chainId = chain.id;
+        if (spawnOrMerge(e, settings, now) && isFlashLike(chain.type, settings) &&
+            settings.antiFlashTriggerOnCast) {
+            triggerAntiFlash(chain.angleDeg, chain.angleDeg, now, settings);
+        }
+        if (step->hasEffect) {
+            demoPending_.active = true;
+            demoPending_.at = now + 0.16;
+            demoPending_.chainId = chain.id;
+            demoPending_.anchorAngle = chain.angleDeg;
+            demoPending_.effectAngle = step->effectAngle;
+            demoPending_.type = step->ability;
+        }
+    } else {
+        if (e.cls == SoundClass::Ability && isFlashLike(e.ability, settings)) {
+            triggerAntiFlash(e.angleDeg, e.angleDeg, now, settings);
+        }
+        spawnOrMerge(e, settings, now);
     }
 
-    int bin = static_cast<int>(e.angleDeg / (360.0f / kHeatBins)) % kHeatBins;
+    const int bin = static_cast<int>(e.angleDeg / (360.0f / kHeatBins)) % kHeatBins;
     snap_.heat[static_cast<size_t>(bin)] = std::min(1.0f, snap_.heat[static_cast<size_t>(bin)] + 0.8f);
-    int neighbor = (bin + 1) % kHeatBins;
+    const int neighbor = (bin + 1) % kHeatBins;
     snap_.heat[static_cast<size_t>(neighbor)] = std::min(1.0f, snap_.heat[static_cast<size_t>(neighbor)] + 0.35f);
-
-    for (int b = 0; b < kBandCount; ++b) {
-        float wobble = static_cast<float>((demoSeed_ >> (b + 3)) % 100) / 100.0f;
-        snap_.bandLevel[static_cast<size_t>(b)] = 0.25f + 0.6f * wobble;
-    }
-    for (int c = 0; c < kMaxChannels; ++c) {
-        snap_.channelLevel[static_cast<size_t>(c)] = c < channels_
-            ? 0.15f + 0.7f * static_cast<float>((demoSeed_ >> (c + 5)) % 100) / 100.0f
-            : 0.0f;
-    }
-    for (int i = 0; i < kSpectrumBins; ++i) {
-        float v = static_cast<float>((demoSeed_ >> (i % 24)) % 100) / 100.0f;
-        snap_.spectrum[static_cast<size_t>(i)] = 0.2f + 0.55f * v;
-    }
-    snap_.peakDb = -24.0f;
-    snap_.sampleRate = sampleRate_;
-    snap_.channels = channels_;
-    snap_.multichannel = multi_;
-    snap_.captureActive = true;
     prune(now, settings);
 }
 
@@ -290,6 +538,7 @@ void Analyzer::analyzeFrame(const float* interleaved, const Settings& settings, 
     for (int b = 0; b < kBandCount; ++b) {
         const int k0 = std::clamp(static_cast<int>(kBandEdges[b] * kFftSize / sampleRate_), 0, kHalf - 1);
         const int k1 = std::clamp(static_cast<int>(kBandEdges[b + 1] * kFftSize / sampleRate_), k0 + 1, kHalf);
+        bandBins_[static_cast<size_t>(b)] = static_cast<float>(k1 - k0);
         const float gainLin = settings.bandGain[b] * settings.bandGain[b];
         float total = 0.0f;
         for (int c = 0; c < channels_; ++c) {
@@ -399,6 +648,16 @@ void Analyzer::analyzeFrame(const float* interleaved, const Settings& settings, 
         prevBandDb_[static_cast<size_t>(b)] = db;
     }
 
+    // Advance a deferred onset before looking for a new one. Classification
+    // uses this later frame, where the transient fills more of the window.
+    if (pendingOnset_.active) {
+        pendingOnset_.hopsLeft--;
+        if (pendingOnset_.hopsLeft <= 0) {
+            finalizePendingOnset(settings, now);
+            pendingOnset_.active = false;
+        }
+    }
+
     if (bestBand >= 0) {
         lastOnset_[static_cast<size_t>(bestBand)] = now;
         SoundEvent e;
@@ -415,48 +674,15 @@ void Analyzer::analyzeFrame(const float* interleaved, const Settings& settings, 
         e.intensity = clampf(0.25f + span / 50.0f, 0.25f, 1.0f);
 
         if (settings.classify) {
-            float lin[kBandCount];
-            float total = 0.0f;
-            for (int b = 0; b < kBandCount; ++b) {
-                lin[b] = std::pow(10.0f, bandDb_[static_cast<size_t>(b)] / 10.0f);
-                total += lin[b];
+            // One deferred onset at a time: bands rising together during the
+            // same transient belong to the same event.
+            if (!pendingOnset_.active) {
+                pendingOnset_.active = true;
+                pendingOnset_.hopsLeft = 2;
+                pendingOnset_.event = e;
             }
-            total += 1e-12f;
-            float low = (lin[0] + lin[1] + lin[2]) / total;
-            float highMid = (lin[3] + lin[4]) / total;
-            float centroid = (lin[0] * 0.0f + lin[1] * 1.0f + lin[2] * 2.0f + lin[3] * 3.0f +
-                              lin[4] * 4.0f + lin[5] * 5.0f) / total;
-            if (highMid > 0.18f && low > 0.18f && peak > settings.noiseGateDb + 14.0f) {
-                e.cls = SoundClass::Gunshot;
-            } else if (centroid >= 3.1f && low < 0.32f) {
-                e.cls = SoundClass::Reload;
-            } else if (centroid >= 2.0f) {
-                e.cls = SoundClass::Ability;
-            } else if (centroid < 1.9f) {
-                e.cls = SoundClass::Footstep;
-            }
-        }
-
-        if (!settings.classEnabled[static_cast<int>(e.cls)]) {
-            // Filtered out by class toggle; do not spawn.
         } else {
-            bool merged = false;
-            for (auto& existing : snap_.events) {
-                if (now - existing.born < settings.mergeMs / 1000.0 &&
-                    angleDelta(existing.angleDeg, e.angleDeg) < 32.0f) {
-                    existing.angleDeg = normDeg(existing.angleDeg * 0.6f + e.angleDeg * 0.4f);
-                    existing.intensity = std::max(existing.intensity, e.intensity);
-                    existing.loudnessDb = std::max(existing.loudnessDb, e.loudnessDb);
-                    existing.born = now;
-                    existing.cls = e.cls;
-                    merged = true;
-                    break;
-                }
-            }
-            if (!merged) {
-                snap_.events.push_back(e);
-                snap_.totalEvents++;
-            }
+            handleEvent(e, settings, now);
         }
     }
 
@@ -507,7 +733,124 @@ void Analyzer::analyzeFrame(const float* interleaved, const Settings& settings, 
     snap_.captureActive = true;
 }
 
+Features Analyzer::frameFeatures() const {
+    Features f;
+    float lin[kBandCount];
+    float total = 0.0f;
+    float peakBandDb = -100.0f;
+    for (int b = 0; b < kBandCount; ++b) {
+        peakBandDb = std::max(peakBandDb, bandDb_[static_cast<size_t>(b)]);
+        // bandDb_ is power per FFT bin averaged over the band; scale by the
+        // number of bins so ratios reflect total band energy.
+        lin[b] = std::pow(10.0f, bandDb_[static_cast<size_t>(b)] / 10.0f) *
+                 bandBins_[static_cast<size_t>(b)];
+        total += lin[b];
+    }
+    total += 1e-12f;
+    const float low = (lin[0] + lin[1] + lin[2]) / total;
+    const float high = (lin[3] + lin[4] + lin[5]) / total;
+    const float air = (lin[4] + lin[5]) / total;
+    const float centroid = (lin[1] * 1.0f + lin[2] * 2.0f + lin[3] * 3.0f +
+                            lin[4] * 4.0f + lin[5] * 5.0f) / total;
+    // Normalised spectral entropy: 0 = all energy in one band, 1 = flat.
+    float entropy = 0.0f;
+    for (int b = 0; b < kBandCount; ++b) {
+        const float p = lin[b] / total;
+        if (p > 1e-6f) entropy -= p * std::log(p);
+    }
+    entropy /= std::log(static_cast<float>(kBandCount));
+    f.centroid = centroid;
+    f.flatness = clampf(entropy, 0.0f, 1.0f);
+    f.lowRatio = low;
+    f.airRatio = air;
+    f.highRatio = high;
+    f.peakDb = peakBandDb;
+    return f;
+}
+
+void Analyzer::finalizePendingOnset(const Settings& settings, double now) {
+    SoundEvent e = pendingOnset_.event;
+    const Features f = frameFeatures();
+    const bool afterGunshot = lastGunshotValid_ &&
+        (now - lastGunshotTime_) * 1000.0 <= static_cast<double>(settings.impactSuppressMs) &&
+        now >= lastGunshotTime_;
+    const Classification cls = classifySound(f, settings.noiseGateDb, afterGunshot);
+    e.cls = cls.cls;
+    e.ability = cls.cls == SoundClass::Ability ? cls.ability : AbilityType::Generic;
+    handleEvent(e, settings, now);
+}
+
+void Analyzer::handleEvent(SoundEvent e, const Settings& settings, double now) {
+    if (e.cls == SoundClass::Gunshot) {
+        // Muzzle report: low/mid bands carry the shooter position. High
+        // bands may carry the crack of a round passing by; they are left
+        // out of the direction so the indicator points at the shooter.
+        if (settings.gunshotShooterOnly) {
+            float muzzleAngle = 0.0f;
+            if (averageBandAngle(bandAngle_, bandValid_, bandDb_,
+                                 std::clamp(settings.gunshotDirBandMax, 0, kBandCount - 1),
+                                 muzzleAngle)) {
+                e.angleDeg = muzzleAngle;
+            }
+        }
+        lastGunshotTime_ = e.born;
+        lastGunshotAngle_ = e.angleDeg;
+        lastGunshotValid_ = true;
+    }
+
+    if (e.cls == SoundClass::Ability) {
+        const bool flashLike = isFlashLike(e.ability, settings);
+        if (settings.abilityThrowerAnchor) {
+            pruneChains(now, settings);
+            const double window = static_cast<double>(std::max(0.1f, settings.abilityChainMs)) / 1000.0;
+            AbilityChain* chain = nullptr;
+            for (auto& c : chains_) {
+                if (c.effectSeen || now - c.start > window) continue;
+                if (c.type == e.ability || c.type == AbilityType::Generic ||
+                    e.ability == AbilityType::Generic) {
+                    chain = &c;
+                    break;
+                }
+            }
+            if (chain) {
+                // Later cue of the same cast: this is the effect landing or
+                // detonating. Keep the thrower's angle on the anchor.
+                if (flashLike) triggerAntiFlash(e.angleDeg, e.angleDeg, now, settings);
+                refreshAnchor(*chain, e, settings, now);
+                if (!settings.abilitySuppressEffects) {
+                    SoundEvent effect = e;
+                    effect.castAnchor = false;
+                    effect.abilityEffect = true;
+                    effect.chainId = 0;
+                    spawnOrMerge(effect, settings, now);
+                }
+            } else {
+                // First cue of a cast: anchor it at the thrower.
+                if (flashLike && settings.antiFlashTriggerOnCast) {
+                    triggerAntiFlash(e.angleDeg, e.angleDeg, now, settings);
+                }
+                AbilityChain created;
+                created.id = nextChainId_++;
+                created.start = now;
+                created.angleDeg = e.angleDeg;
+                created.type = e.ability;
+                chains_.push_back(created);
+                e.castAnchor = true;
+                e.chainId = created.id;
+                spawnOrMerge(e, settings, now);
+            }
+        } else {
+            if (flashLike) triggerAntiFlash(e.angleDeg, e.angleDeg, now, settings);
+            spawnOrMerge(e, settings, now);
+        }
+    } else {
+        spawnOrMerge(e, settings, now);
+    }
+}
+
 void Analyzer::process(SampleRing& ring, const Settings& settings, double now, bool demo) {
+    lastSettings_ = settings;
+    hasSettings_ = true;
     double dt = std::clamp(now - lastNow_, 0.0, 0.25);
     lastNow_ = now;
     setMode(settings.mode);
@@ -518,9 +861,13 @@ void Analyzer::process(SampleRing& ring, const Settings& settings, double now, b
         ring.discard();
         pending_.clear();
         pendingFrames_ = 0;
+        pendingOnset_ = PendingOnset{};
         decayHeat(dt);
+        updateDemoPending(settings, now);
         synthesize(settings, now);
+        pruneChains(now, settings);
         prune(now, settings);
+        publishAntiFlash(now);
         return;
     }
 
@@ -554,5 +901,7 @@ void Analyzer::process(SampleRing& ring, const Settings& settings, double now, b
     }
 
     if (!processed) decayHeat(dt);
+    pruneChains(now, settings);
     prune(now, settings);
+    publishAntiFlash(now);
 }

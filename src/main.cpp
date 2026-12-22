@@ -136,6 +136,10 @@ void handleHotkey(App& app, int id) {
             ShowWindow(app.mainHwnd, SW_RESTORE);
             SetForegroundWindow(app.mainHwnd);
             break;
+        case 5:
+            app.analyzer.testAntiFlash(app.now, 0.0f);
+            app.statusMessage = "Anti-flash warning test fired (front).";
+            break;
         default:
             break;
     }
@@ -352,6 +356,7 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE, LPSTR, int) {
     registerHotkey(hwnd, 2, 'C', "Ctrl+Alt+C", hotkeyFailures);
     registerHotkey(hwnd, 3, 'D', "Ctrl+Alt+D", hotkeyFailures);
     registerHotkey(hwnd, 4, 'O', "Ctrl+Alt+O", hotkeyFailures);
+    registerHotkey(hwnd, 5, 'F', "Ctrl+Alt+F", hotkeyFailures);
     if (!hotkeyFailures.empty()) {
         app.statusError = "Hotkeys already in use: " + hotkeyFailures;
     }
@@ -416,7 +421,7 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE, LPSTR, int) {
         }
 
         const double overlayInterval = 1.0 / static_cast<double>(std::clamp(s.overlayFps, 15, 144));
-        if (app.overlay.hwnd() && s.overlayEnabled && now - lastOverlay >= overlayInterval) {
+        if (app.overlay.hwnd() && now - lastOverlay >= overlayInterval) {
             app.overlay.update(app.analyzer.snapshot(), s, now);
             lastOverlay = now;
         }
@@ -462,7 +467,7 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE, LPSTR, int) {
     }
 
     config::save(app.settings, config::settingsPath());
-    for (int id = 1; id <= 4; ++id) UnregisterHotKey(hwnd, id);
+    for (int id = 1; id <= 5; ++id) UnregisterHotKey(hwnd, id);
     app.capture.stop();
     app.overlay.destroy();
 

@@ -18,6 +18,8 @@ public:
     void destroy();
 
     void applySettings(const Settings& settings);
+    // Renders the radar overlay (when enabled) and the full-monitor anti-flash
+    // warning (when a warning is active). Safe to call with either feature off.
     void update(const RadarSnapshot& snapshot, const Settings& settings, double now);
 
     void setVisible(bool visible);
@@ -31,6 +33,12 @@ private:
     void releaseSurface();
     void positionWindow(const Settings& settings, int width, int height);
 
+    bool createAntiFlashWindow(HINSTANCE instance);
+    void destroyAntiFlashWindow();
+    void recreateAntiFlashSurface(int width, int height);
+    void releaseAntiFlashSurface();
+    void updateAntiFlash(const AntiFlashState& state, const Settings& settings, double now);
+
     HWND hwnd_ = nullptr;
     Settings* settings_ = nullptr;
 
@@ -43,4 +51,15 @@ private:
     int width_ = 0;
     int height_ = 0;
     bool visible_ = false;
+
+    // Separate click-through layered window covering the selected monitor.
+    HWND antiHwnd_ = nullptr;
+    HDC antiDC_ = nullptr;
+    HBITMAP antiDib_ = nullptr;
+    void* antiBits_ = nullptr;
+    Gdiplus::Bitmap* antiBitmap_ = nullptr;
+    Gdiplus::Graphics* antiGraphics_ = nullptr;
+    int antiW_ = 0;
+    int antiH_ = 0;
+    bool antiVisible_ = false;
 };

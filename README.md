@@ -1,28 +1,38 @@
 # Valoradar
 
-A native Windows directional sound radar for Valorant. It captures what your game plays through your speakers or headset, works out **which direction** each notable sound comes from, and shows it as a Fortnite-style compass of fading sound arcs around your crosshair — fully transparent, click-through, and drawn on top of the game — plus a live preview and full control panel in a regular desktop window.
+A native Windows directional sound radar for Valorant. It captures what your game plays through your speakers or headset, works out **which direction** each notable sound comes from, labels **what kind of sound it is**, and shows it as a Fortnite-style compass of fading sound arcs and icons around your crosshair — fully transparent, click-through, and drawn on top of the game — plus a live preview and full control panel in a regular desktop window.
 
-By default the overlay is a **transparent crosshair compass**: no disc, no box, no background, nothing over the crosshair. Only coloured arcs appear at the rim around the middle of the screen, one per sound, pointing toward where it came from. A classic opaque radar disc style is also available.
+By default the overlay is a **transparent crosshair compass**: no disc, no box, no background, nothing over the crosshair. Only coloured arcs with a glyph icon appear at the rim around the middle of the screen, one per sound, pointing toward where it came from. A classic opaque radar disc style is also available.
 
-It is a real native application: C++20, Win32, Direct3D 11 + Dear ImGui for the control window, GDI+ layered window (`UpdateLayeredWindow`) for the overlay, and WASAPI loopback for audio. No Python, no Electron, no injection.
+New in **v1.1.0**:
+
+- **Sound-class icons** — every trigger draws a distinct glyph: footstep, gunshot, reload, bullet whiz/impact, and a dedicated icon per ability subtype (flash, blind, pull, smoke, molly, concuss, reveal, heal, barrier, slow, mobility, generic). Two styles: coloured badge + dark glyph, or glyph only with a drop shadow.
+- **Ability sub-classification** — abilities are labelled into 12 subtypes, each individually toggleable and recolourable. `Smoke` and `Impact` are hidden by default.
+- **Origin anchoring** — gunshots point at the **shooter's muzzle**, not at where the bullet whizzed past; ability casts anchor on the **thrower** and later effect cues (detonation, landing, blinding light) merge back into that anchor instead of spawning a second marker.
+- **Pre-flash anti-flash warning** — a `FLASH INCOMING` banner, screen-edge glow and direction dial appear from the flash cue **before the effect pops**, and only when the flash would land inside your front view cone.
+
+It is a real native application: C++20, Win32, Direct3D 11 + Dear ImGui for the control window, GDI+ layered windows (`UpdateLayeredWindow`) for the overlay and warning, and WASAPI loopback for audio. No Python, no Electron, no injection.
 
 ```
 valoradar/
   CMakeLists.txt
   README.md
   src/
-    main.cpp      app shell: window, D3D11, hotkeys, main loop, lifecycle
-    app.h         shared application state
-    ui.h / .cpp   ImGui control panel (preview, tabs, presets, dialogs)
+    main.cpp        app shell: window, D3D11, hotkeys, main loop, lifecycle
+    app.h           shared application state
+    ui.h / .cpp     ImGui control panel (preview, tabs, presets, dialogs)
     audio.h / .cpp  WASAPI loopback capture + lock-free sample ring
-    dsp.h / .cpp  FFT analyzer, direction finding, onsets, classification, heat
-    radar.h / .cpp  radar drawing (ImGui preview + GDI+ overlay share one look)
-    overlay.h / .cpp  transparent, topmost, click-through layered window
+    classifier.h/.cpp  spectral features, ability profiles, sound class heuristic
+    dsp.h / .cpp    FFT analyzer, direction finding, onsets, anchoring, anti-flash trigger, heat
+    radar.h / .cpp  radar and icon drawing (ImGui preview + GDI+ overlay share one look)
+    overlay.h / .cpp  transparent, topmost, click-through radar and anti-flash layered windows
     config.h / .cpp  JSON settings and presets in %APPDATA%\Valoradar
-    json.h / .cpp  small dependency-free JSON reader/writer
-    common.h      Settings, events, snapshot types
+    json.h / .cpp   small dependency-free JSON reader/writer
+    common.h        Settings, events, snapshot types
+  tests/
+    tests.cpp       headless regression tests (ValoradarTests.exe)
   third_party/imgui  vendored Dear ImGui 1.90.9 (core + win32 + dx11)
-  build/            CMake output (Valoradar.exe); not tracked
+  build/            CMake output (Valoradar.exe, ValoradarTests.exe); not tracked
 ```
 
 ## Quick start
@@ -31,9 +41,9 @@ Download [**Valoradar.exe**](https://github.com/Nyeoom/valoradar/releases/latest
 
 On launch it loads `%APPDATA%\Valoradar\settings.json` (created on first exit), starts capturing the system default output device, and centers the transparent compass on the primary monitor so the arcs surround the game crosshair.
 
-- **Header**: live/idle status, Start/Stop capture, **Demo** (synthesised indicators to try the radar without audio), **Overlay** toggle, Save settings.
+- **Header**: live/idle status, Start/Stop capture, **Demo** (synthesised tour of every class, ability and the anti-flash warning), **Overlay** toggle, Save settings.
 - **Left panel**: live radar preview, indicator count, peak level, total events, source format.
-- **Right panel**: `Audio`, `Detection`, `Appearance`, `Overlay`, `Presets`, `About` tabs.
+- **Right panel**: `Audio`, `Detection`, `Anti-Flash`, `Appearance`, `Overlay`, `Presets`, `About` tabs.
 
 ## Hotkeys (global)
 
@@ -43,6 +53,7 @@ On launch it loads `%APPDATA%\Valoradar\settings.json` (created on first exit), 
 | `Ctrl + Alt + C` | Toggle click-through (off = grab and drag the radar with the mouse) |
 | `Ctrl + Alt + D` | Toggle demo mode |
 | `Ctrl + Alt + O` | Bring the control window to the front |
+| `Ctrl + Alt + F` | Fire a test anti-flash warning (front, 0°) |
 | `Ctrl + S` | Save settings (when the control window is focused) |
 
 If another application already owns a hotkey, the app reports which one failed to register in the header.
@@ -60,34 +71,74 @@ With a true 7.1 mix, front-left, front-right, back-left, back-right, side channe
 
 ### Stereo limitation
 
-If the device only delivers stereo (the common case for headsets), front and back cannot be distinguished: both collapse to the same left/right pan. In that mode the app shows angles between −90° and +90° only and labels the preview `STEREO`. `Stereo` channel mode on a surround device deliberately folds left/right speakers together to emulate this.
+If the device only delivers stereo (the common case for headsets), front and back cannot be distinguished: both collapse to the same left/right pan. In that mode the app shows angles between −90° and +90° only and labels the preview `STEREO`. `Stereo` channel mode on a surround device deliberately folds left/right speakers together to emulate this. The anti-flash front-cone test needs 7.1 for the same reason.
 
 ## What the radar shows
 
 Two styles, switchable in **Appearance → Style**:
 
-- **Crosshair compass (default)** — completely transparent. No disc, no background, no centre marker. Each sound is an arc hugging the rim of an invisible circle around the crosshair; faint optional guide rings help orientation. This is the Fortnite-like look.
+- **Crosshair compass (default)** — completely transparent. No disc, no background, no centre marker. Each sound is an arc hugging the rim of an invisible circle around the crosshair with its icon on the rim; faint optional guide rings help orientation. This is the Fortnite-like look.
 - **Disc** — the classic radar: translucent filled circle, rings, sweep, centre arrow. Position it in a corner or anywhere else.
 
 Both styles draw the same data:
 
-- **Arcs / wedges** = detected sound transients, coloured by class, sized by intensity, direction = angle, half-width = uncertainty, fading over the configured lifetime. Newer sounds are brighter; merged repeats refresh the arc.
+- **Arcs / wedges** = detected sound transients, coloured by class (or ability subtype), sized by intensity, direction = angle, half-width = uncertainty, fading over the configured lifetime. Newer sounds are brighter; merged repeats refresh the arc.
+- **Icons** — Fortnite-style glyphs drawn on each indicator. Style **Coloured badge + dark glyph** (default) puts the glyph in a class-coloured round badge; **Glyph only (drop shadow)** draws the bare glyph with a soft shadow so the arc colour carries the class. **Icon size** scales them 0.6×–1.8×. Turn icons off in **Appearance → Icons**.
 - **F/R/B/L ticks** (F = front/up, R = right, B = back/down, L = left), optional 90° rotation and left/right inversion for setups where the image feels mirrored.
 - **Sweep** line for a radar feel (speed adjustable, can be turned off; in compass style it starts outside the crosshair area).
 - **Directional heat**: a faint glow that lingers in directions that recently carried sound, so you keep a short-term sense of where activity was.
-- **Class letters** (optional): `F` footstep, `G` gunshot, `R` reload, `A` ability, `?` unknown.
+- **Class letters** (optional): `F` footstep, `G` gunshot, `R` reload, `A` ability, `?` unknown — useful alongside or instead of icons.
 
 ### Sound classes
 
-Classification is a band-ratio heuristic, not a trained model, and is only a colour/label hint — direction is computed the same way regardless:
+Classification is a band-ratio heuristic, not a trained model, and is a colour/icon hint — direction is computed the same way regardless. Every class can be disabled (its indicators are dropped) or recoloured in **Detection → Sound classes** and **Appearance → Colors**.
 
-- **Gunshot** — strong low + high-mid energy at high level (broadband crack).
-- **Reload** — mostly high-frequency energy with little low end.
-- **Ability** — mid/high-mid dominated.
-- **Footstep** — low-frequency dominated.
-- **Unknown** — anything that does not clearly match.
+| Class | Icon | How it is recognised (cue from the shooter's perspective) |
+| --- | --- | --- |
+| **Footstep** | boot print | Low-frequency dominated, low spectral centroid, little air energy |
+| **Gunshot** | pistol | Loud broadband crack with strong low + high energy |
+| **Reload** | circular arrows | High-frequency dominated, flatter spectrum, little low end |
+| **Ability** | per subtype | Mid / high-mid dominated with a match to one of the ability profiles; subtype icon shown |
+| **Bullet whiz / impact** | impact burst | Pure high-frequency transient right after a gunshot with almost no low energy; **hidden by default** |
+| **Unknown** | question mark | Anything that does not clearly match |
 
-Every class can be disabled (its indicators are dropped) or recoloured in **Detection → Sound classes** and **Appearance → Colors**.
+### Ability subtypes
+
+Each ability cue is matched to the nearest of 11 spectral profiles (or `Generic` when none is close):
+
+| Subtype | Icon | Subtype | Icon |
+| --- | --- | --- | --- |
+| **Flash** | starburst | **Concuss** | spiral / dizzy |
+| **Blind** | eye with slash | **Reveal** | eye / scan |
+| **Pull** | inward arrows | **Heal** | plus |
+| **Smoke** | cloud (hidden by default) | **Barrier** | wall |
+| **Molly / fire** | flame | **Slow** | snowflake |
+| **Mobility** | sprint chevrons | **Generic** | spark |
+
+Every subtype has its own checkbox in **Detection → Ability subclasses** (plus All / Hide all / Default buttons) and its own colour in **Appearance → Colors → Ability subclass colors**. Disabling a subtype drops only those cues; the `Ability` class stays on for the others.
+
+### Origin anchoring
+
+Real game audio is a mix of cues from different places; the direction that matters is where the *source* is, not where the sound ends up.
+
+- **Gunshots point at the shooter.** The muzzle boom lives in the low and low-mid bands; the crack and bullet whiz are brighter and can smear toward another direction. The gunshot's angle is the energy-weighted circular mean of **muzzle bands 0..N** (default `N = 2`: Sub + Low + Mid; range 0–4). Turn *Gunshots point at the shooter* off to use the full-spectrum direction instead.
+- **Bullet whiz / impact is suppressed after a gunshot.** High-frequency-only transients arriving within **Impact suppression** (default 450 ms, range 100–1000 ms) of a gunshot are labelled `Impact` instead of a new sound. Because the `Bullet whiz / impact` class is off by default they do not draw a misleading second indicator; enable the class to see them at their own angle.
+- **Abilities point at the thrower.** The first cast cue of an ability anchors an indicator at the caster's direction. Later cues within the **Effect chain window** (default 900 ms, range 150–2500 ms) that match the same cast are merged into that anchor: the marker stays on the thrower and the chain is marked as having its effect merged. With **Suppress separate effect cues** on (default), effect cues (detonation, landing, blinding light) never draw at their own location. Turn it off to also draw the effect as a separate indicator; turn *Abilities point at the thrower* off to treat every cue as an independent sound.
+
+### Pre-flash anti-flash warning
+
+Flashbangs and blinds blind you *after* their effect cue, so the warning is driven by the sound cue that precedes the pop, using only audio:
+
+- **Front-cone test** — the warning fires only if the flash direction is inside the front cone around the centre of your view. Default **±75°** (range 15–180°). A cone of 75° covers anything within 75° of the crosshair; a flash behind or beside you is ignored by default.
+- **Trigger on the cast cue** (default) — the first cast cue of a Flash/Blind chain can raise the warning by itself; turn it off to wait for the follow-up effect cue. **Include Blind cues** also warns on cues classified as `Blind`.
+- **Timing** — the warning stays visible for **Lead time** (default 450 ms, range 150–1500 ms), fading in at the start and out near the end. Repeat cues within **Minimum re-trigger gap** (default 200 ms) extend the warning and restart the pulse instead of stacking.
+- **What is drawn** on a separate click-through, topmost layered window (`SoundRadarAntiFlash`) on the selected monitor, even while the radar overlay itself is toggled off:
+  - a rounded **banner** top-centre with the title `FLASH INCOMING`, the subtext *"Look away or turn from the flash before it pops"*, a countdown bar, and a **direction dial** whose arrow points along the flash angle (0° = up/front) with a numeric degree readout;
+  - a **screen-edge glow** around the whole monitor in the warning colour, pulsing on trigger;
+  - optional **Pulse** (the whole warning can be static if disabled), **Banner and direction dial** and **Screen edge glow** toggles, **Warning scale** (0.6×–1.8×) and a **Warning colour** picker.
+- **Test** — the **Anti-Flash → Test warning** button and `Ctrl + Alt + F` fire a front (0°) test warning regardless of the enabled state or cone so you can tune the look. Demo mode also plays a synthetic flash cast to exercise the real trigger path.
+
+Because the cone test relies on knowing whether a sound is in front of or behind you, it only works properly with a **7.1 speaker layout and spatial sound off** (see above). Stereo collapses front and back to the same pan, so a rear flash can test as inside the cone. The warning is a heuristic audio cue, not a screen reader: if the game emits no audible cast cue before the flash, no warning can be produced.
 
 ## Features
 
@@ -102,14 +153,20 @@ Every class can be disabled (its indicators are dropped) or recoloured in **Dete
 **Detection**
 - 2048-point FFT per channel, 512-sample hop (43 ms window, 10.7 ms update at 48 kHz), Hann window.
 - Six configurable bands (Sub 20–120 Hz, Low 120–400, Mid 400–1500, High-mid 1.5–4 k, High 4–10 k, Air 10–20 k): on/off, per-band gain, live level meter. Bands drive both detection and direction.
-- Adaptive per-band noise floor, sensitivity, noise gate, spectral-flux onset test.
+- Adaptive per-band noise floor, sensitivity, noise gate, spectral-flux onset test with deferred classification so the cue's full envelope is measured.
+- **Sound classes**: enable/disable and colour each of the six classes; **Ability subclasses**: 12 individual toggles with All / Hide all / Default; **Origin anchoring**: shooter anchoring + muzzle band limit, impact suppression window, thrower anchoring, effect suppression and chain window.
 - Event merging by time window and angle, configurable lifetime and maximum indicator count.
 - Directional heat map with adjustable strength and optional 90° rotation + L/R invert.
 
+**Anti-Flash**
+- Enable toggle, Include Blind cues, Trigger on the cast cue, Only when the flash is on screen, Front cone half-angle, Lead time, Minimum re-trigger gap, Banner and direction dial / Screen edge glow / Pulse toggles, Warning scale, Warning colour, Test warning button and live state readout.
+
 **Appearance**
 - Style: transparent crosshair compass or classic disc.
-- Radar diameter, number of range rings, background opacity (disc only), ring opacity, sweep on/off + speed, ticks/cardinals, class letters, heat on/off + strength.
-- Colour pickers (RGBA) for ring, accent and all five sound classes; reset appearance.
+- Radar diameter, number of range rings, background opacity (disc only), ring opacity, sweep on/off + speed, ticks/cardinals, class letters.
+- **Icons**: Sound icons on/off, Icon style (coloured badge + dark glyph / glyph only with drop shadow), Icon size.
+- Directional heat on/off + strength, 90° rotation, invert left/right.
+- Colour pickers (RGBA) for ring, accent, every sound class, all 12 ability subtypes, bullet whiz/impact and the anti-flash warning colour; Reset appearance.
 
 **Overlay**
 - Layered, per-monitor-DPI-aware, topmost, never steals focus; click-through by default.
@@ -121,7 +178,20 @@ Every class can be disabled (its indicators are dropped) or recoloured in **Dete
 - Settings auto-save on exit and on demand; Reload settings; Reset everything; Open config folder.
 
 **Demo mode**
-- Synthesises realistic random events, heat, meters and spectrum so you can evaluate the look and tune settings without launching the game or capturing audio.
+- Runs a looping synthetic tour that covers every sound class, ability subtype, shooter/thrower anchoring and a flash cast that exercises the real anti-flash trigger — so you can evaluate the look and tune settings without launching the game or capturing audio.
+
+## Settings file
+
+`%APPDATA%\Valoradar\settings.json` stores everything. v1.1.0 adds:
+
+| Section | Keys |
+| --- | --- |
+| `detection` | `classEnabled[6]`, `abilityEnabled[12]`, `gunshotShooterOnly`, `gunshotDirBandMax`, `impactSuppressMs`, `abilityThrowerAnchor`, `abilitySuppressEffects`, `abilityChainMs` |
+| `antiFlash` | `enabled`, `includeBlind`, `triggerOnCast`, `requireFront`, `coneDeg`, `leadMs`, `minIntervalMs`, `banner`, `edge`, `pulse`, `scale` |
+| `radar` | `icons`, `iconStyle` (0 badge / 1 glyph-only), `iconScale` |
+| `colors` | `abilities[12]`, `impact`, `antiFlash` |
+
+Older v1.0 configs load cleanly: missing keys take their defaults, and a legacy `colors.ability` entry is migrated to the `Generic` ability colour.
 
 ## Building from source
 
@@ -147,6 +217,16 @@ cmake --build build
 
 The result is `build\Valoradar.exe` (or `build\Release\Valoradar.exe` for the MSVC generator). MinGW builds are linked with `-static -static-libgcc -static-libstdc++`.
 
+### Regression tests
+
+`ValoradarTests.exe` is built alongside the app (target `ValoradarTests`, sources in `tests/tests.cpp`). It is a headless console program that feeds synthetic cues through the real classifier, analyzer, anchoring logic, anti-flash trigger, demo tour and config serializer:
+
+```powershell
+.\build\ValoradarTests.exe
+```
+
+Expected output ends with `162 checks, 0 failed`.
+
 ## Files
 
 | Path | Purpose |
@@ -159,18 +239,20 @@ The result is `build\Valoradar.exe` (or `build\Release\Valoradar.exe` for the MS
 1. `AudioCapture` opens the chosen render endpoint with `AUDCLNT_STREAMFLAGS_LOOPBACK`, requests the shared mix format and pushes interleaved float samples into a lock-free single-producer/single-consumer ring buffer.
 2. `Analyzer::process` drains the ring on the UI/overlay thread, keeps a sliding 2048-sample window per channel, and advances by 512 samples per hop. Each channel gets a windowed FFT; power is summed into the six bands.
 3. For every band the direction is computed from speaker geometry: the energy-weighted vector sum of the speaker unit vectors for multichannel layouts (from the channel mask), or the left/right inter-channel level difference for stereo. Rotate/invert are applied here.
-4. An adaptive per-band baseline tracks the noise floor. When a band jumps above the baseline by a sensitivity-scaled margin, exceeds the noise gate and shows positive flux, the strongest band spawns an event (or refreshes an existing nearby one within the merge window/angle). The event inherits that band's direction, a loudness-derived intensity and an uncertainty half-width.
-5. Events fade over their lifetime and are drawn by the same routine shape in two renderers: Dear ImGui's draw list for the preview and GDI+ into a 32-bpp premultiplied ARGB bitmap which is pushed to the layered overlay window with `UpdateLayeredWindow`.
+4. An adaptive per-band baseline tracks the noise floor. When a band jumps above the baseline by a sensitivity-scaled margin, exceeds the noise gate and shows positive flux, an onset is queued and classified two hops later so its full envelope is available. The classifier (`classifier.cpp`) extracts spectral features — centroid, flatness, low/high/air energy ratios, peak level — and routes the cue to Footstep, Gunshot, Reload, Impact, Unknown, or Ability (matched to the nearest of 11 ability profiles, else Generic).
+5. Events are spawned or merged in `spawnOrMerge`, subject to `classEnabled` / `abilityEnabled`. Gunshots compute their angle from the muzzle bands and remember it so shorter impacts within the suppression window are labelled `Impact` instead of spawning a fresh gunshot. Ability cues maintain a chain: the first cast cue anchors the event, later matching cues inside the chain window refresh that anchor and mark the effect as merged (or spawn an effect event when suppression is off).
+6. A flash-like cast (or effect, depending on `antiFlashTriggerOnCast`) checks the front cone around 0° and raises `AntiFlashState` with the cue angle, lead time and pulse sequence. `publishAntiFlash` expires it after its lead time.
+7. Events fade over their lifetime and are drawn by the same code in two renderers: Dear ImGui's draw list for the preview, and GDI+ into 32-bpp premultiplied ARGB bitmaps pushed to layered windows with `UpdateLayeredWindow` — the radar overlay and the anti-flash banner/edge-glow window (which is shown only while a warning is active).
 
 No game process is opened, no memory is read and no network traffic is generated — the app only listens to the Windows audio render endpoint.
 
 ## Notes and limitations
 
 - **Loopback captures everything** played on that device: game, music, voice chat, browser. Mute music and chat for clean cues. Other people's voice chat in Valorant is *not* positional and will appear as extra sound.
-- **Exclusive fullscreen covers the overlay.** Run Valorant in Borderless / Windowed Fullscreen so the topmost layered window can draw over it.
-- **Stereo cannot resolve front/back**; see above. Some games downmix their own audio to stereo even on 7.1 Windows configurations — if all channels light up identically, the game is not outputting surround.
-- **Classification is heuristic** and may mislabel, especially with music or overlapping sounds. Turn it off or hide classes you do not trust.
-- **Overlay over anti-cheat games:** the overlay is an ordinary external topmost window and does not inject into or hook the game. Riot's third-party policy still applies to overlays in general — use at your own discretion; this project is not affiliated with or endorsed by Riot Games. Valorant is a trademark of Riot Games, Inc.
+- **Exclusive fullscreen covers the overlay.** Run Valorant in Borderless / Windowed Fullscreen so the topmost layered windows can draw over it.
+- **Stereo cannot resolve front/back**; see above. Some games downmix their own audio to stereo even on 7.1 Windows configurations — if all channels light up identically, the game is not outputting surround. The anti-flash front-cone test needs true 360° direction to avoid warning on rear flashes.
+- **Classification and anchoring are heuristics** and may mislabel or mis-anchor, especially with music, voice chat or overlapping sounds. Disable classes/subtypes you do not trust, or turn classification off. The anti-flash warning is audio-only and not a screen reader — it can only fire when a flash cast cue is actually audible before the effect.
+- **Overlay over anti-cheat games:** the overlays are ordinary external topmost windows and do not inject into or hook the game. Riot's third-party policy still applies to overlays in general — use at your own discretion; this project is not affiliated with or endorsed by Riot Games. Valorant is a trademark of Riot Games, Inc.
 - Peak level is uncalibrated band power in dB, useful for comparing loudness rather than as dBFS.
 - The control window is rendered with Direct3D 11 (WARP software fallback is used automatically if no hardware device is available).
 

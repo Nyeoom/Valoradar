@@ -71,13 +71,39 @@ bool Overlay::create(HINSTANCE instance, Settings* settings) {
                             0, 0, 200, 200, nullptr, nullptr, instance, this);
     if (!hwnd_) return false;
 
+    // The warning window is optional; the radar still works if it fails.
+    createAntiFlashWindow(instance);
+
     ShowWindow(hwnd_, SW_SHOWNOACTIVATE);
     visible_ = true;
     if (settings) applySettings(*settings);
     return true;
 }
 
+bool Overlay::createAntiFlashWindow(HINSTANCE instance) {
+    WNDCLASSEXW wc{};
+    wc.cbSize = sizeof(wc);
+    wc.style = CS_HREDRAW | CS_VREDRAW;
+    wc.lpfnWndProc = &Overlay::wndProc;
+    wc.hInstance = instance;
+    wc.hCursor = LoadCursorA(nullptr, IDC_ARROW);
+    wc.lpszClassName = L"SoundRadarAntiFlash";
+    if (!RegisterClassExW(&wc) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) {
+        return false;
+    }
+    const DWORD exStyle = WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST |
+                          WS_EX_NOACTIVATE | WS_EX_TRANSPARENT;
+    antiHwnd_ = CreateWindowExW(exStyle, L"SoundRadarAntiFlash", L"Valoradar Anti-Flash",
+                                WS_POPUP, 0, 0, 100, 100, nullptr, nullptr, instance, nullptr);
+    return antiHwnd_ != nullptr;
+}
+
 void Overlay::destroy() {
+    releaseAntiFlashSurface();
+    if (antiHwnd_) {
+        DestroyWindow(antiHwnd_);
+        antiHwnd_ = nullptr;
+    }
     releaseSurface();
     if (hwnd_) {
         DestroyWindow(hwnd_);
@@ -140,6 +166,119 @@ void Overlay::recreateSurface(int width, int height) {
     SelectObject(memDC_, dib_);
     width_ = width;
     height_ = height;
+}
+
+void Overlay::releaseAntiFlashSurface() {
+    delete antiGraphics_;
+    antiGraphics_ = nullptr;
+    delete antiBitmap_;
+    antiBitmap_ = nullptr;
+    if (antiDC_) {
+        DeleteDC(antiDC_);
+        antiDC_ = nullptr;
+    }
+    if (antiDib_) {
+        DeleteObject(antiDib_);
+        antiDib_ = nullptr;
+    }
+    antiBits_ = nullptr;
+    antiW_ = 0;
+    antiH_ = 0;
+    antiVisible_ = false;
+}
+
+void Overlay::recreateAntiFlashSurface(int width, int height) {
+    releaseAntiFlashSurface();
+    if (width <= 0 || height <= 0) return;
+
+    antiBitmap_ = new Gdiplus::Bitmap(width, height, PixelFormat32bppPARGB);
+    if (!antiBitmap_ || antiBitmap_->GetLastStatus() != Gdiplus::Ok) {
+        releaseAntiFlashSurface();
+        return;
+    }
+    antiGraphics_ = new Gdiplus::Graphics(antiBitmap_);
+    antiGraphics_->SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+    antiGraphics_->SetTextRenderingHint(Gdiplus::TextRenderingHintAntiAliasGridFit);
+    antiGraphics_->SetCompositingMode(Gdiplus::CompositingModeSourceOver);
+    antiGraphics_->SetCompositingQuality(Gdiplus::CompositingQualityHighQuality);
+
+    BITMAPINFO bmi{};
+    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth = width;
+    bmi.bmiHeader.biHeight = -height;
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+
+    antiDib_ = CreateDIBSection(nullptr, &bmi, DIB_RGB_COLORS, &antiBits_, nullptr, 0);
+    if (!antiDib_) {
+        releaseAntiFlashSurface();
+        return;
+    }
+    antiDC_ = CreateCompatibleDC(nullptr);
+    if (!antiDC_) {
+        releaseAntiFlashSurface();
+        return;
+    }
+    SelectObject(antiDC_, antiDib_);
+    antiW_ = width;
+    antiH_ = height;
+}
+
+void Overlay::updateAntiFlash(const AntiFlashState& state, const Settings& settings, double now) {
+    if (!antiHwnd_) return;
+
+    // The analyzer only raises state for enabled warnings (or the explicit
+    // test trigger), so the state itself is the source of truth here.
+    const bool show = state.active &&
+                      now >= state.start && now <= state.until &&
+                      (settings.antiFlashBanner || settings.antiFlashEdge);
+    if (!show) {
+        if (antiVisible_) {
+            ShowWindow(antiHwnd_, SW_HIDE);
+            antiVisible_ = false;
+        }
+        return;
+    }
+
+    auto list = monitors();
+    const int index = std::clamp(settings.monitor, 0, static_cast<int>(list.size()) - 1);
+    const RECT& full = list[static_cast<size_t>(index)].full;
+    const int w = static_cast<int>(full.right - full.left);
+    const int h = static_cast<int>(full.bottom - full.top);
+    if (w <= 0 || h <= 0) return;
+    if (w != antiW_ || h != antiH_ || !antiBitmap_ || !antiGraphics_ || !antiDC_) {
+        recreateAntiFlashSurface(w, h);
+    }
+    if (!antiBitmap_ || !antiGraphics_ || !antiDC_) return;
+
+    antiGraphics_->Clear(Gdiplus::Color(0, 0, 0, 0));
+    radar::drawAntiFlashGdiplus(*antiGraphics_, w, h, state, settings, now);
+
+    Gdiplus::BitmapData data{};
+    Gdiplus::Rect rect(0, 0, w, h);
+    if (antiBitmap_->LockBits(&rect, Gdiplus::ImageLockModeRead, PixelFormat32bppPARGB, &data) != Gdiplus::Ok) {
+        return;
+    }
+    for (int y = 0; y < h; ++y) {
+        const auto* src = static_cast<const uint8_t*>(data.Scan0) + static_cast<size_t>(y) * data.Stride;
+        auto* dst = static_cast<uint8_t*>(antiBits_) + static_cast<size_t>(y) * static_cast<size_t>(w) * 4;
+        std::memcpy(dst, src, static_cast<size_t>(w) * 4);
+    }
+    antiBitmap_->UnlockBits(&data);
+
+    POINT dstPoint{ full.left, full.top };
+    SIZE size{ w, h };
+    POINT srcPoint{ 0, 0 };
+    BLENDFUNCTION blend{ AC_SRC_OVER, 0, 255, AC_SRC_ALPHA };
+    HDC screen = GetDC(nullptr);
+    UpdateLayeredWindow(antiHwnd_, screen, &dstPoint, &size, antiDC_, &srcPoint, 0, &blend, ULW_ALPHA);
+    ReleaseDC(nullptr, screen);
+
+    if (!antiVisible_) {
+        SetWindowPos(antiHwnd_, HWND_TOPMOST, full.left, full.top, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        antiVisible_ = true;
+    }
 }
 
 void Overlay::positionWindow(const Settings& settings, int width, int height) {
@@ -232,6 +371,8 @@ void Overlay::setVisible(bool visible) {
 }
 
 void Overlay::update(const RadarSnapshot& snapshot, const Settings& settings, double now) {
+    updateAntiFlash(snapshot.antiFlash, settings, now);
+
     if (!hwnd_ || !visible_ || !graphics_ || !bitmap_ || !dib_ || !memDC_) return;
     if (width_ <= 0 || height_ <= 0) return;
 

@@ -116,7 +116,28 @@ json::Value toJson(const Settings& s) {
     putBoolArray(detection, "bandEnabled", s.bandEnabled, kBandCount);
     putFloatArray(detection, "bandGain", s.bandGain, kBandCount);
     putBoolArray(detection, "classEnabled", s.classEnabled, static_cast<int>(SoundClass::Count));
+    putBoolArray(detection, "abilityEnabled", s.abilityEnabled, static_cast<int>(AbilityType::Count));
+    detection.object.emplace_back("gunshotShooterOnly", json::Value::makeBool(s.gunshotShooterOnly));
+    detection.object.emplace_back("gunshotDirBandMax", json::Value::makeNumber(s.gunshotDirBandMax));
+    detection.object.emplace_back("impactSuppressMs", json::Value::makeNumber(s.impactSuppressMs));
+    detection.object.emplace_back("abilityThrowerAnchor", json::Value::makeBool(s.abilityThrowerAnchor));
+    detection.object.emplace_back("abilitySuppressEffects", json::Value::makeBool(s.abilitySuppressEffects));
+    detection.object.emplace_back("abilityChainMs", json::Value::makeNumber(s.abilityChainMs));
     root.object.emplace_back("detection", std::move(detection));
+
+    json::Value anti = json::Value::makeObject();
+    anti.object.emplace_back("enabled", json::Value::makeBool(s.antiFlashEnabled));
+    anti.object.emplace_back("includeBlind", json::Value::makeBool(s.antiFlashIncludeBlind));
+    anti.object.emplace_back("triggerOnCast", json::Value::makeBool(s.antiFlashTriggerOnCast));
+    anti.object.emplace_back("requireFront", json::Value::makeBool(s.antiFlashRequireFront));
+    anti.object.emplace_back("coneDeg", json::Value::makeNumber(s.antiFlashConeDeg));
+    anti.object.emplace_back("leadMs", json::Value::makeNumber(s.antiFlashLeadMs));
+    anti.object.emplace_back("minIntervalMs", json::Value::makeNumber(s.antiFlashMinIntervalMs));
+    anti.object.emplace_back("banner", json::Value::makeBool(s.antiFlashBanner));
+    anti.object.emplace_back("edge", json::Value::makeBool(s.antiFlashEdge));
+    anti.object.emplace_back("pulse", json::Value::makeBool(s.antiFlashPulse));
+    anti.object.emplace_back("scale", json::Value::makeNumber(s.antiFlashScale));
+    root.object.emplace_back("antiFlash", std::move(anti));
 
     json::Value radar = json::Value::makeObject();
     radar.object.emplace_back("style", json::Value::makeNumber(s.style));
@@ -128,6 +149,9 @@ json::Value toJson(const Settings& s) {
     radar.object.emplace_back("sweepSpeed", json::Value::makeNumber(s.sweepSpeed));
     radar.object.emplace_back("ticks", json::Value::makeBool(s.ticks));
     radar.object.emplace_back("labels", json::Value::makeBool(s.labels));
+    radar.object.emplace_back("icons", json::Value::makeBool(s.icons));
+    radar.object.emplace_back("iconStyle", json::Value::makeNumber(s.iconStyle));
+    radar.object.emplace_back("iconScale", json::Value::makeNumber(s.iconScale));
     radar.object.emplace_back("heat", json::Value::makeBool(s.heat));
     radar.object.emplace_back("heatStrength", json::Value::makeNumber(s.heatStrength));
     radar.object.emplace_back("invertLR", json::Value::makeBool(s.invertLR));
@@ -138,10 +162,18 @@ json::Value toJson(const Settings& s) {
     putColor(colors, "footstep", s.colFootstep);
     putColor(colors, "gunshot", s.colGunshot);
     putColor(colors, "reload", s.colReload);
-    putColor(colors, "ability", s.colAbility);
+    putColor(colors, "impact", s.colImpact);
     putColor(colors, "unknown", s.colUnknown);
+    json::Value abilities = json::Value::makeArray();
+    for (int i = 0; i < static_cast<int>(AbilityType::Count); ++i) {
+        json::Value c = json::Value::makeArray();
+        for (int k = 0; k < 4; ++k) c.array.push_back(json::Value::makeNumber(s.colAbilityType[i][k]));
+        abilities.array.push_back(std::move(c));
+    }
+    colors.object.emplace_back("abilities", std::move(abilities));
     putColor(colors, "ring", s.colRing);
     putColor(colors, "accent", s.colAccent);
+    putColor(colors, "antiFlash", s.colAntiFlash);
     root.object.emplace_back("colors", std::move(colors));
 
     json::Value overlay = json::Value::makeObject();
@@ -182,7 +214,28 @@ void fromJson(const json::Value& root, Settings& s) {
         getBoolArray(*d, "bandEnabled", s.bandEnabled, kBandCount);
         getFloatArray(*d, "bandGain", s.bandGain, kBandCount);
         getBoolArray(*d, "classEnabled", s.classEnabled, static_cast<int>(SoundClass::Count));
+        getBoolArray(*d, "abilityEnabled", s.abilityEnabled, static_cast<int>(AbilityType::Count));
         for (float& g : s.bandGain) g = std::clamp(g, 0.0f, 4.0f);
+        s.gunshotShooterOnly = getBool(*d, "gunshotShooterOnly", s.gunshotShooterOnly);
+        s.gunshotDirBandMax = std::clamp(static_cast<int>(getNumber(*d, "gunshotDirBandMax", s.gunshotDirBandMax)), 0, 4);
+        s.impactSuppressMs = static_cast<float>(std::clamp(getNumber(*d, "impactSuppressMs", s.impactSuppressMs), 0.0, 2000.0));
+        s.abilityThrowerAnchor = getBool(*d, "abilityThrowerAnchor", s.abilityThrowerAnchor);
+        s.abilitySuppressEffects = getBool(*d, "abilitySuppressEffects", s.abilitySuppressEffects);
+        s.abilityChainMs = static_cast<float>(std::clamp(getNumber(*d, "abilityChainMs", s.abilityChainMs), 100.0, 3000.0));
+    }
+
+    if (const json::Value* a = getObject(root, "antiFlash")) {
+        s.antiFlashEnabled = getBool(*a, "enabled", s.antiFlashEnabled);
+        s.antiFlashIncludeBlind = getBool(*a, "includeBlind", s.antiFlashIncludeBlind);
+        s.antiFlashTriggerOnCast = getBool(*a, "triggerOnCast", s.antiFlashTriggerOnCast);
+        s.antiFlashRequireFront = getBool(*a, "requireFront", s.antiFlashRequireFront);
+        s.antiFlashConeDeg = static_cast<float>(std::clamp(getNumber(*a, "coneDeg", s.antiFlashConeDeg), 5.0, 180.0));
+        s.antiFlashLeadMs = std::clamp(static_cast<int>(getNumber(*a, "leadMs", s.antiFlashLeadMs)), 50, 3000);
+        s.antiFlashMinIntervalMs = std::clamp(static_cast<int>(getNumber(*a, "minIntervalMs", s.antiFlashMinIntervalMs)), 0, 3000);
+        s.antiFlashBanner = getBool(*a, "banner", s.antiFlashBanner);
+        s.antiFlashEdge = getBool(*a, "edge", s.antiFlashEdge);
+        s.antiFlashPulse = getBool(*a, "pulse", s.antiFlashPulse);
+        s.antiFlashScale = static_cast<float>(std::clamp(getNumber(*a, "scale", s.antiFlashScale), 0.5, 2.0));
     }
 
     if (const json::Value* r = getObject(root, "radar")) {
@@ -195,6 +248,9 @@ void fromJson(const json::Value& root, Settings& s) {
         s.sweepSpeed = static_cast<float>(std::clamp(getNumber(*r, "sweepSpeed", s.sweepSpeed), 5.0, 360.0));
         s.ticks = getBool(*r, "ticks", s.ticks);
         s.labels = getBool(*r, "labels", s.labels);
+        s.icons = getBool(*r, "icons", s.icons);
+        s.iconStyle = std::clamp(static_cast<int>(getNumber(*r, "iconStyle", s.iconStyle)), 0, 1);
+        s.iconScale = static_cast<float>(std::clamp(getNumber(*r, "iconScale", s.iconScale), 0.5, 2.0));
         s.heat = getBool(*r, "heat", s.heat);
         s.heatStrength = static_cast<float>(std::clamp(getNumber(*r, "heatStrength", s.heatStrength), 0.0, 1.5));
         s.invertLR = getBool(*r, "invertLR", s.invertLR);
@@ -207,10 +263,30 @@ void fromJson(const json::Value& root, Settings& s) {
         getColor(*c, "footstep", s.colFootstep);
         getColor(*c, "gunshot", s.colGunshot);
         getColor(*c, "reload", s.colReload);
-        getColor(*c, "ability", s.colAbility);
+        getColor(*c, "impact", s.colImpact);
         getColor(*c, "unknown", s.colUnknown);
+        if (const json::Value* ab = c->find("abilities");
+            ab && ab->type == json::Value::Type::Array) {
+            for (int i = 0; i < static_cast<int>(AbilityType::Count) &&
+                            i < static_cast<int>(ab->array.size()); ++i) {
+                const json::Value& row = ab->array[static_cast<size_t>(i)];
+                if (row.type != json::Value::Type::Array) continue;
+                for (int k = 0; k < 4 && k < static_cast<int>(row.array.size()); ++k) {
+                    if (row.array[static_cast<size_t>(k)].type == json::Value::Type::Number) {
+                        s.colAbilityType[i][k] = clamp01(row.array[static_cast<size_t>(k)].number);
+                    }
+                }
+            }
+        } else {
+            // v1.0 settings had one shared ability colour; map it to Generic.
+            float legacy[4] = { s.colAbilityType[static_cast<int>(AbilityType::Generic)][0], s.colAbilityType[static_cast<int>(AbilityType::Generic)][1],
+                                s.colAbilityType[static_cast<int>(AbilityType::Generic)][2], s.colAbilityType[static_cast<int>(AbilityType::Generic)][3] };
+            getColor(*c, "ability", legacy);
+            for (int k = 0; k < 4; ++k) s.colAbilityType[static_cast<int>(AbilityType::Generic)][k] = legacy[k];
+        }
         getColor(*c, "ring", s.colRing);
         getColor(*c, "accent", s.colAccent);
+        getColor(*c, "antiFlash", s.colAntiFlash);
     }
 
     if (const json::Value* o = getObject(root, "overlay")) {

@@ -17,7 +17,25 @@ enum class SoundClass : int {
     Gunshot,
     Reload,
     Ability,
+    Impact,     // bullet whiz / landing crack, hidden by default
     Unknown,
+    Count
+};
+
+// Ability subclasses identified from the sound signature of the cue.
+enum class AbilityType : int {
+    Flash = 0,
+    Blind,
+    Pull,
+    Smoke,
+    Molly,
+    Concuss,
+    Reveal,
+    Heal,
+    Barrier,
+    Slow,
+    Mobility,
+    Generic,
     Count
 };
 
@@ -27,6 +45,7 @@ inline const char* soundClassName(SoundClass c) {
         case SoundClass::Gunshot:  return "Gunshot";
         case SoundClass::Reload:   return "Reload";
         case SoundClass::Ability:  return "Ability";
+        case SoundClass::Impact:   return "Bullet whiz / impact";
         default:                   return "Unknown";
     }
 }
@@ -37,7 +56,25 @@ inline const char* soundClassLetter(SoundClass c) {
         case SoundClass::Gunshot:  return "G";
         case SoundClass::Reload:   return "R";
         case SoundClass::Ability:  return "A";
+        case SoundClass::Impact:   return "I";
         default:                   return "?";
+    }
+}
+
+inline const char* abilityTypeName(AbilityType a) {
+    switch (a) {
+        case AbilityType::Flash:    return "Flash";
+        case AbilityType::Blind:    return "Blind";
+        case AbilityType::Pull:     return "Pull";
+        case AbilityType::Smoke:    return "Smoke";
+        case AbilityType::Molly:    return "Molly / fire";
+        case AbilityType::Concuss:  return "Concuss";
+        case AbilityType::Reveal:   return "Reveal";
+        case AbilityType::Heal:     return "Heal";
+        case AbilityType::Barrier:  return "Barrier";
+        case AbilityType::Slow:     return "Slow";
+        case AbilityType::Mobility: return "Mobility";
+        default:                    return "Generic ability";
     }
 }
 
@@ -47,12 +84,26 @@ struct SoundEvent {
     float intensity = 0.0f;       // 0..1, drives size and opacity
     float loudnessDb = -90.0f;
     SoundClass cls = SoundClass::Unknown;
+    AbilityType ability = AbilityType::Generic;
+    bool castAnchor = false;      // ability origin (thrower) anchor, not the effect location
+    bool abilityEffect = false;   // at least one effect cue was merged into this anchor
+    uint32_t chainId = 0;         // ability cast chain identifier (0 = none)
     double born = 0.0;            // seconds on the app clock
     bool stereo = false;          // true when front/back could not be resolved
 };
 
+struct AntiFlashState {
+    bool active = false;
+    float angleDeg = 0.0f;        // direction of the flash source (warning arrow)
+    float checkAngleDeg = 0.0f;   // direction tested against the screen cone
+    double start = 0.0;
+    double until = 0.0;
+    uint32_t seq = 0;             // increments every time a warning (re)triggers
+};
+
 struct RadarSnapshot {
     std::vector<SoundEvent> events;
+    AntiFlashState antiFlash;
     std::array<float, kHeatBins> heat{};
     std::array<float, kBandCount> bandLevel{};
     std::array<float, kMaxChannels> channelLevel{};
@@ -83,7 +134,35 @@ struct Settings {
     bool classify = true;
     bool bandEnabled[kBandCount] = { true, true, true, true, true, true };
     float bandGain[kBandCount] = { 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f };
-    bool classEnabled[static_cast<int>(SoundClass::Count)] = { true, true, true, true, true };
+    // Footstep, Gunshot, Reload, Ability, Impact (off), Unknown
+    bool classEnabled[static_cast<int>(SoundClass::Count)] = { true, true, true, true, false, true };
+    // Flash, Blind, Pull, Smoke (off), Molly, Concuss, Reveal, Heal, Barrier, Slow, Mobility, Generic
+    bool abilityEnabled[static_cast<int>(AbilityType::Count)] = {
+        true, true, true, false, true, true, true, true, true, true, true, true
+    };
+
+    // Gunshot origin: point at the shooter's muzzle, not at the whiz / landing crack.
+    bool gunshotShooterOnly = true;
+    int gunshotDirBandMax = 2;     // bands 0..N feed the muzzle direction (0..4)
+    float impactSuppressMs = 450.0f;
+
+    // Ability origin: the first cue anchors the thrower; later effect cues merge into it.
+    bool abilityThrowerAnchor = true;
+    bool abilitySuppressEffects = true;
+    float abilityChainMs = 900.0f;
+
+    // Anti-flash warning fired from the sound cue, only when the flash is in the front cone.
+    bool antiFlashEnabled = true;
+    bool antiFlashIncludeBlind = true;
+    bool antiFlashTriggerOnCast = true;
+    bool antiFlashRequireFront = true;
+    float antiFlashConeDeg = 75.0f;
+    int antiFlashLeadMs = 450;
+    int antiFlashMinIntervalMs = 200;
+    bool antiFlashBanner = true;
+    bool antiFlashEdge = true;
+    bool antiFlashPulse = true;
+    float antiFlashScale = 1.0f;
 
     int style = 1;             // 0 = disc, 1 = crosshair compass (transparent)
     int radarSize = 300;
@@ -94,6 +173,9 @@ struct Settings {
     float sweepSpeed = 80.0f;
     bool ticks = false;
     bool labels = false;
+    bool icons = true;         // draw the sound icon on each indicator
+    int iconStyle = 0;         // 0 = coloured badge + dark glyph, 1 = glyph only
+    float iconScale = 1.0f;
     bool heat = false;
     float heatStrength = 0.55f;
     bool invertLR = false;
@@ -102,10 +184,25 @@ struct Settings {
     float colFootstep[4] = { 0.36f, 0.86f, 1.00f, 1.0f };
     float colGunshot[4]  = { 1.00f, 0.33f, 0.30f, 1.0f };
     float colReload[4]   = { 1.00f, 0.78f, 0.26f, 1.0f };
-    float colAbility[4]  = { 0.72f, 0.46f, 1.00f, 1.0f };
+    float colImpact[4]   = { 0.95f, 0.55f, 0.45f, 1.0f };
     float colUnknown[4]  = { 0.75f, 0.78f, 0.84f, 1.0f };
+    float colAbilityType[static_cast<int>(AbilityType::Count)][4] = {
+        { 1.00f, 0.88f, 0.30f, 1.0f }, // Flash
+        { 0.80f, 0.42f, 1.00f, 1.0f }, // Blind
+        { 0.48f, 0.42f, 1.00f, 1.0f }, // Pull
+        { 0.62f, 0.67f, 0.72f, 1.0f }, // Smoke
+        { 1.00f, 0.48f, 0.16f, 1.0f }, // Molly
+        { 0.30f, 0.78f, 1.00f, 1.0f }, // Concuss
+        { 0.22f, 0.92f, 0.82f, 1.0f }, // Reveal
+        { 0.34f, 0.92f, 0.46f, 1.0f }, // Heal
+        { 0.42f, 0.70f, 1.00f, 1.0f }, // Barrier
+        { 0.66f, 0.90f, 1.00f, 1.0f }, // Slow
+        { 1.00f, 0.44f, 0.74f, 1.0f }, // Mobility
+        { 0.72f, 0.46f, 1.00f, 1.0f }, // Generic
+    };
     float colRing[4]     = { 0.85f, 0.90f, 1.00f, 0.60f };
     float colAccent[4]   = { 1.00f, 0.28f, 0.34f, 1.0f };
+    float colAntiFlash[4] = { 1.00f, 0.72f, 0.16f, 1.0f };
 
     bool overlayEnabled = true;
     bool clickThrough = true;
@@ -120,5 +217,11 @@ struct Settings {
     bool demo = false;
     bool autoStart = true;
 };
+
+inline bool eventVisible(const Settings& s, SoundClass cls, AbilityType ability) {
+    if (!s.classEnabled[static_cast<int>(cls)]) return false;
+    if (cls == SoundClass::Ability && !s.abilityEnabled[static_cast<int>(ability)]) return false;
+    return true;
+}
 
 Settings defaultSettings();

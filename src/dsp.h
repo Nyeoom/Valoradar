@@ -1,6 +1,7 @@
 #pragma once
 
 #include "audio.h"
+#include "classifier.h"
 #include "common.h"
 
 #include <array>
@@ -34,11 +35,54 @@ public:
 
     const RadarSnapshot& snapshot() const { return snap_; }
 
+    // Fires the anti-flash warning immediately, as if a flash sound cue had
+    // been detected at angleDeg (0 = front). Used by the "Test warning" button.
+    void testAntiFlash(double now, float angleDeg);
+
 private:
+    struct AbilityChain {
+        uint32_t id = 0;
+        double start = 0.0;
+        float angleDeg = 0.0f;
+        AbilityType type = AbilityType::Generic;
+        bool effectSeen = false;
+    };
+
+    struct DemoPending {
+        bool active = false;
+        double at = 0.0;
+        uint32_t chainId = 0;
+        float anchorAngle = 0.0f;
+        float effectAngle = 0.0f;
+        AbilityType type = AbilityType::Generic;
+    };
+
+    // An onset is classified one or two hops later, once more of the transient
+    // sits inside the analysis window. Early windowing smears the spectrum and
+    // would otherwise turn every sharp cue into a broadband gunshot.
+    struct PendingOnset {
+        bool active = false;
+        int hopsLeft = 0;
+        SoundEvent event;
+    };
+
     void analyzeFrame(const float* interleaved, const Settings& settings, double now);
     void synthesize(const Settings& settings, double now);
     void prune(double now, const Settings& settings);
     void decayHeat(double dt);
+    Features frameFeatures() const;
+    void finalizePendingOnset(const Settings& settings, double now);
+    void handleEvent(SoundEvent e, const Settings& settings, double now);
+
+    void triggerAntiFlash(float displayAngle, float checkAngle, double now, const Settings& settings);
+    bool isFlashLike(AbilityType type, const Settings& settings) const;
+    bool spawnOrMerge(const SoundEvent& raw, const Settings& settings, double now);
+    SoundEvent* findAnchor(uint32_t chainId);
+    void refreshAnchor(AbilityChain& chain, const SoundEvent& cue, const Settings& settings, double now);
+    void pruneChains(double now, const Settings& settings);
+    void publishAntiFlash(double now);
+    void spawnDemoEvent(const SoundEvent& raw, const Settings& settings, double now);
+    void updateDemoPending(const Settings& settings, double now);
 
     int sampleRate_ = 48000;
     int channels_ = 2;
@@ -53,6 +97,7 @@ private:
 
     std::array<std::array<float, 1024>, kMaxChannels> power_{};
     std::array<float, kBandCount> bandDb_{};
+    std::array<float, kBandCount> bandBins_{};
     std::array<float, kBandCount> prevBandDb_{};
     std::array<float, kBandCount> baselineDb_{};
     std::array<double, kBandCount> lastOnset_{};
@@ -61,8 +106,27 @@ private:
     std::array<float, kMaxChannels> channelAngle_{};
     std::array<bool, kMaxChannels> channelValid_{};
 
+    PendingOnset pendingOnset_;
+
+    // Gunshot origin tracking (bullet whiz / impact suppression).
+    double lastGunshotTime_ = -10.0;
+    float lastGunshotAngle_ = 0.0f;
+    bool lastGunshotValid_ = false;
+
+    // Ability origin chains (thrower anchor).
+    std::vector<AbilityChain> chains_;
+    uint32_t nextChainId_ = 1;
+
+    // Anti-flash warning state.
+    AntiFlashState antiFlash_;
+    double antiFlashSeqTime_ = -10.0;
+
     RadarSnapshot snap_;
+    Settings lastSettings_;
+    bool hasSettings_ = false;
     double lastDemo_ = -10.0;
     double lastNow_ = 0.0;
     uint32_t demoSeed_ = 0x9e3779b9u;
+    int demoStep_ = 0;
+    DemoPending demoPending_;
 };
