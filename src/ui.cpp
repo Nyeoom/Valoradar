@@ -204,7 +204,7 @@ void drawHeader(App& app) {
     ImGui::SameLine();
     ImGui::TextDisabled("VALORANT AUDIO VECTOR");
     ImGui::SameLine(ImGui::GetWindowWidth() - 74.0f * app.uiScale);
-    ImGui::TextDisabled("v1.2");
+    ImGui::TextDisabled("v1.3");
 
     bool running = app.capture.running();
     ImGui::TextColored(running ? kGreen : kTextDim, running ? "● LIVE" : "● IDLE");
@@ -971,13 +971,15 @@ void drawAboutTab(App&) {
     ImGui::PushFont(g_title);
     ImGui::TextColored(kAccent, "VALORADAR");
     ImGui::PopFont();
-    ImGui::TextDisabled("Real-time directional audio overlay for Windows. Version 1.2.0.");
+    ImGui::TextDisabled("Real-time directional audio overlay for Windows. Version 1.3.0.");
 
     section("HOW IT WORKS");
     ImGui::BulletText("WASAPI loopback captures the selected render device as float PCM.");
     ImGui::BulletText("2048-point FFT per channel, 512-sample hop (43 ms window, 10.7 ms update).");
     ImGui::BulletText("Per-band energy drives direction: discrete speaker mapping for 5.1/7.1, inter-channel amplitude balance for stereo.");
     ImGui::BulletText("A cue's bearing merges all active bands and onset frames; a centre needle and narrow block show it.");
+    ImGui::BulletText("Gliding: each cue keeps an ID and spectral fingerprint; while audible, live audio steers its bearing.");
+    ImGui::BulletText("The block, needle and icon ease along the shortest arc; on 7.1 a detected camera turn rotates every indicator.");
     ImGui::BulletText("Adaptive noise floor plus spectral flux triggers one indicator per transient.");
     ImGui::BulletText("Classifier labels Footstep, Gunshot, Reload, Ability, Impact and Unknown; each gets a distinct icon.");
     ImGui::BulletText("Ability subtypes: Flash, Blind, Pull, Smoke, Molly, Concuss, Reveal, Heal, Barrier, Slow, Mobility, Generic.");
@@ -988,7 +990,8 @@ void drawAboutTab(App&) {
 
     section("LIMITS");
     ImGui::BulletText("Stereo mixes resolve left/right and approximate angle, not front/back.");
-    ImGui::BulletText("7.1 needs Windows speaker configuration set to 7.1 and spatial sound disabled.");
+    ImGui::BulletText("7.1 needs Windows speaker configuration set to 7.1 and spatial sound disabled for full-circle gliding.");
+    ImGui::BulletText("Gliding is audio-only: a finished cue holds its last bearing and fades; overlapping loud sounds can blur the bearing.");
     ImGui::BulletText("Sound classification is a band-ratio heuristic, not a trained model.");
     ImGui::BulletText("The anti-flash warning is audio-only and depends on a flash cue being audible before the effect; it is not a screen reader.");
     ImGui::BulletText("Loopback includes every app on the device. Mute music and voice chat.");

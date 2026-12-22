@@ -601,31 +601,34 @@ void drawCommonImGui(ImDrawList* dl, ImVec2 c, float radius, const RadarSnapshot
         float alpha = eventAlpha(e, s, now);
         if (alpha < 0.01f) continue;
         const float* col = classColor(s, e.cls, e.ability);
+        // Render the eased bearing so camera turns slide the block around the
+        // ring instead of snapping it to each new analysis frame.
+        const float bearing = e.glideAngleDeg;
         // Pinpoint blocks: a few degrees wide by default, scaled by the user's
         // block-width setting. The needle always carries the exact bearing.
         float unc = clampf(e.uncertaintyDeg * widthScale, 0.6f, 45.0f);
-        float a0 = e.angleDeg - unc;
-        float a1 = e.angleDeg + unc;
+        float a0 = bearing - unc;
+        float a1 = bearing + unc;
 
         imWedge(dl, c, inner, outer + 4.0f, a0, a1, imColor(col, alpha * 0.09f));
         imWedge(dl, c, inner, outer + 2.0f, a0, a1, imColor(col, alpha * 0.18f));
         imWedge(dl, c, inner, outer, a0, a1, imColor(col, alpha * 0.85f));
 
         if (s.indicatorNeedle) {
-            imPrecisionNeedle(dl, c, inner, outer, e.angleDeg, col, alpha);
+            imPrecisionNeedle(dl, c, inner, outer, bearing, col, alpha);
         } else if (!compass) {
-            Pt tip = pointOn(c.x, c.y, outer, e.angleDeg);
+            Pt tip = pointOn(c.x, c.y, outer, bearing);
             dl->AddCircleFilled(ImVec2(tip.x, tip.y), 2.5f + e.intensity * 3.5f,
                                 imColor(col, alpha * 0.95f), 16);
         }
 
         if (s.icons) {
-            Pt ip = pointOn(c.x, c.y, iconOrbit, e.angleDeg);
+            Pt ip = pointOn(c.x, c.y, iconOrbit, bearing);
             drawEventIconIm(dl, ImVec2(ip.x, ip.y), badgeR, e, s, alpha);
         }
 
         if (s.labels) {
-            Pt mid = pointOn(c.x, c.y, (inner + outer) * 0.5f, e.angleDeg);
+            Pt mid = pointOn(c.x, c.y, (inner + outer) * 0.5f, bearing);
             ImU32 labelColor = ImGui::ColorConvertFloat4ToU32(ImVec4(0.02f, 0.03f, 0.04f, alpha));
             imTextCentered(dl, mid.x, mid.y, 11.0f, labelColor, soundClassLetter(e.cls));
         }
@@ -758,30 +761,31 @@ void drawGdiplus(Gdiplus::Graphics& g, float cx, float cy, float radius,
         float alpha = eventAlpha(e, settings, now);
         if (alpha < 0.01f) continue;
         const float* col = classColor(settings, e.cls, e.ability);
+        const float bearing = e.glideAngleDeg;
         float unc = clampf(e.uncertaintyDeg * widthScale, 0.6f, 45.0f);
-        float a0 = e.angleDeg - unc;
-        float a1 = e.angleDeg + unc;
+        float a0 = bearing - unc;
+        float a1 = bearing + unc;
 
         gdiWedge(g, cx, cy, inner, outer + 4.0f, a0, a1, gdipColor(col, alpha * 0.09f));
         gdiWedge(g, cx, cy, inner, outer + 2.0f, a0, a1, gdipColor(col, alpha * 0.18f));
         gdiWedge(g, cx, cy, inner, outer, a0, a1, gdipColor(col, alpha * 0.85f));
 
         if (settings.indicatorNeedle) {
-            gdiPrecisionNeedle(g, cx, cy, inner, outer, e.angleDeg, col, alpha);
+            gdiPrecisionNeedle(g, cx, cy, inner, outer, bearing, col, alpha);
         } else if (!compass) {
-            Pt tip = pointOn(cx, cy, outer, e.angleDeg);
+            Pt tip = pointOn(cx, cy, outer, bearing);
             float dotR = 2.5f + e.intensity * 3.5f;
             Gdiplus::SolidBrush dot(gdipColor(col, alpha * 0.95f));
             g.FillEllipse(&dot, tip.x - dotR, tip.y - dotR, dotR * 2.0f, dotR * 2.0f);
         }
 
         if (settings.icons) {
-            Pt ip = pointOn(cx, cy, iconOrbit, e.angleDeg);
+            Pt ip = pointOn(cx, cy, iconOrbit, bearing);
             drawEventIconGdi(g, ip.x, ip.y, badgeR, e, settings, alpha);
         }
 
         if (settings.labels) {
-            Pt mid = pointOn(cx, cy, (inner + outer) * 0.5f, e.angleDeg);
+            Pt mid = pointOn(cx, cy, (inner + outer) * 0.5f, bearing);
             wchar_t letter[2] = { static_cast<wchar_t>(soundClassLetter(e.cls)[0]), 0 };
             const float labelCol[4] = { 0.02f, 0.03f, 0.04f, alpha };
             gdiTextCentered(g, labelFont, mid.x, mid.y, gdipColor(labelCol, 1.0f), letter);

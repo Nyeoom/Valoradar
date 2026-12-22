@@ -433,6 +433,183 @@ void testDirectionPrecision() {
     }
 }
 
+void testIndicatorGlide() {
+    std::printf("audio: live bearing glide tracks turns\n");
+    Settings s;
+    s.lifetime = 2.0f;
+
+    // Sustained 7.1 heal tone pans from back-left (225) to back-right (135) as
+    // the player turns right. One indicator must follow the mix and slide,
+    // never reprint at a new angle.
+    auto panSignal = [](double t, float* out) {
+        for (int c = 0; c < 8; ++c) out[c] = 0.0f;
+        if (t < 0.30 || t >= 1.30) return;
+        const double lt = t - 0.30;
+        const float env = cueEnv(lt, 1.0, 0.02, 0.10);
+        float theta = 0.0f;
+        if (t > 0.50) {
+            theta = static_cast<float>(std::clamp((t - 0.50) / 0.40, 0.0, 1.0)) *
+                    (kPi * 0.5f);
+        }
+        const float tone = 0.12f * healCue(lt) * env;
+        out[4] = tone * std::cos(theta); // BL (225 deg)
+        out[5] = tone * std::sin(theta); // BR (135 deg)
+    };
+
+    Rig rig(8, kMask71, s);
+    uint64_t id = 0;
+    bool saw = false;
+    SoundEvent first{}, mid{}, last{};
+    float glideMin = 360.0f;
+    float glideMax = -360.0f;
+    float maxStep = 0.0f;
+    float prevGlide = 0.0f;
+    bool havePrev = false;
+    int maxHealIndicators = 0;
+    rig.feed(1.45, panSignal, [&](const RadarSnapshot& snap, double t) {
+        std::vector<uint64_t> healIds;
+        for (const SoundEvent& e : snap.events) {
+            if (e.cls != SoundClass::Ability || e.ability != AbilityType::Heal) continue;
+            if (std::find(healIds.begin(), healIds.end(), e.id) == healIds.end()) healIds.push_back(e.id);
+            if (!saw) {
+                saw = true;
+                id = e.id;
+            }
+            if (e.id != id) continue;
+            if (t >= 0.42 && t < 0.52) first = e;
+            if (t >= 0.695 && t < 0.705) mid = e;
+            if (t >= 1.30) last = e;
+            if (havePrev) maxStep = std::max(maxStep, angleDelta(prevGlide, e.glideAngleDeg));
+            prevGlide = e.glideAngleDeg;
+            havePrev = true;
+            glideMin = std::min(glideMin, e.glideAngleDeg);
+            glideMax = std::max(glideMax, e.glideAngleDeg);
+        }
+        maxHealIndicators = std::max(maxHealIndicators, static_cast<int>(healIds.size()));
+    });
+
+    check(saw, "sustained 7.1 pan cue detected");
+    check(maxHealIndicators == 1, "panning cue keeps one indicator, got " +
+                                      std::to_string(maxHealIndicators));
+    check(angleDelta(first.angleDeg, 225.0f) < 4.0f,
+          "pan cue starts at back-left (225), got " + std::to_string(first.angleDeg));
+    check(angleDelta(mid.angleDeg, 180.0f) < 18.0f,
+          "pan cue follows the live mix through back (180), got " + std::to_string(mid.angleDeg));
+    check(angleDelta(last.angleDeg, 135.0f) < 5.0f,
+          "pan cue glides to back-right (135), got " + std::to_string(last.angleDeg));
+    check(angleDelta(last.glideAngleDeg, last.angleDeg) < 2.0f,
+          "rendered glide settles on the measured bearing");
+    check(glideMax - glideMin > 60.0f, "rendered bearing travels across the pan, got " +
+                                           std::to_string(glideMax - glideMin) + " deg");
+    check(maxStep < 8.0f, "rendered bearing never jumps, max step " +
+                              std::to_string(maxStep) + " deg");
+
+    // A different, later sound must not drag the older indicator around.
+    auto mixedSignal = [](double t, float* out) {
+        for (int c = 0; c < 8; ++c) out[c] = 0.0f;
+        if (t >= 0.30 && t < 0.55) {
+            const float cue = 0.6f * shortCue(t - 0.30, 0.25, healCue);
+            out[2] = cue; // front centre, band 3
+        } else if (t >= 0.80 && t < 0.95) {
+            const float cue = 0.6f * shortCue(t - 0.80, 0.15, flashCue);
+            out[5] = cue; // back-right, broadband
+        }
+    };
+    Rig mixed(8, kMask71, s);
+    uint64_t healId = 0;
+    float healStart = 0.0f;
+    float healEnd = 0.0f;
+    bool sawFlash = false;
+    float flashAngle = 0.0f;
+    mixed.feed(1.25, mixedSignal, [&](const RadarSnapshot& snap, double) {
+        for (const SoundEvent& e : snap.events) {
+            if (e.cls == SoundClass::Ability && e.ability == AbilityType::Heal) {
+                if (healId == 0) {
+                    healId = e.id;
+                    healStart = e.angleDeg;
+                }
+                if (e.id == healId) healEnd = e.angleDeg;
+            }
+            if (e.cls == SoundClass::Ability && e.ability == AbilityType::Flash) {
+                sawFlash = true;
+                flashAngle = e.angleDeg;
+            }
+        }
+    });
+    check(healId != 0, "front heal cue detected for isolation test");
+    check(angleDelta(healStart, 0.0f) < 4.0f && angleDelta(healEnd, 0.0f) < 4.0f,
+          "unrelated flash does not drag the older heal indicator");
+    check(sawFlash && angleDelta(flashAngle, 135.0f) < 12.0f,
+          "flash keeps its own back-right bearing, got " + std::to_string(flashAngle));
+
+    // Crossfade around front: front-left (315) -> front-centre (0) ->
+    // front-right (45). The bearing wraps through north along the shortest arc
+    // and the rendered glide eases behind the live target instead of jumping.
+    auto wrapSignal = [](double t, float* out) {
+        for (int c = 0; c < 8; ++c) out[c] = 0.0f;
+        if (t < 0.30 || t >= 1.30) return;
+        const float env = cueEnv(t - 0.30, 1.0, 0.02, 0.10);
+        const float tone = 0.12f * healCue(t - 0.30) * env;
+        if (t < 0.50) {
+            out[0] = tone; // FL (315 deg)
+        } else if (t < 0.70) {
+            const float a = static_cast<float>((t - 0.50) / 0.20) * (kPi * 0.5f);
+            out[0] = tone * std::cos(a); // FL
+            out[2] = tone * std::sin(a); // FC (0 deg)
+        } else if (t < 0.90) {
+            const float a = static_cast<float>((t - 0.70) / 0.20) * (kPi * 0.5f);
+            out[2] = tone * std::cos(a); // FC
+            out[1] = tone * std::sin(a); // FR (45 deg)
+        } else {
+            out[1] = tone; // FR
+        }
+    };
+    Rig wrap(8, kMask71, s);
+    uint64_t wrapId = 0;
+    float wrapStart = 0.0f;
+    float wrapEnd = 0.0f;
+    float nearNorth = 999.0f;
+    float wrapTravel = 0.0f;
+    float wrapMaxStep = 0.0f;
+    float wrapMaxLag = 0.0f;
+    bool haveWrapPrev = false;
+    float wrapPrev = 0.0f;
+    wrap.feed(1.45, wrapSignal, [&](const RadarSnapshot& snap, double t) {
+        for (const SoundEvent& e : snap.events) {
+            if (e.cls != SoundClass::Ability || e.ability != AbilityType::Heal) continue;
+            if (wrapId == 0) {
+                wrapId = e.id;
+                wrapStart = e.glideAngleDeg;
+            }
+            if (e.id != wrapId) continue;
+            if (haveWrapPrev) {
+                const float step = angleDelta(wrapPrev, e.glideAngleDeg);
+                wrapMaxStep = std::max(wrapMaxStep, step);
+                wrapTravel += step;
+            }
+            wrapPrev = e.glideAngleDeg;
+            haveWrapPrev = true;
+            if (t >= 0.60) nearNorth = std::min(nearNorth, angleDelta(e.glideAngleDeg, 0.0f));
+            wrapMaxLag = std::max(wrapMaxLag, angleDelta(e.angleDeg, e.glideAngleDeg));
+            if (t >= 1.30) wrapEnd = e.glideAngleDeg;
+        }
+    });
+    check(wrapId != 0, "wrap-around pan cue detected");
+    check(angleDelta(wrapStart, 315.0f) < 5.0f,
+          "wrap cue starts at front-left (315), got " + std::to_string(wrapStart));
+    check(nearNorth < 8.0f,
+          "wrap cue crosses front (0 deg), closest " + std::to_string(nearNorth));
+    check(angleDelta(wrapEnd, 45.0f) < 5.0f,
+          "wrap cue settles at front-right (45), got " + std::to_string(wrapEnd));
+    check(wrapTravel > 70.0f && wrapTravel < 120.0f,
+          "wrap cue travels ~90 deg the short way, got " + std::to_string(wrapTravel));
+    check(wrapMaxStep < 8.0f,
+          "wrap glide never jumps, max step " + std::to_string(wrapMaxStep));
+    check(wrapMaxLag > 0.3f && wrapMaxLag < 30.0f,
+          "rendered bearing trails the live target smoothly, max lag " +
+              std::to_string(wrapMaxLag));
+}
+
 void testAbilityThrowerAnchor() {
     std::printf("audio: ability thrower anchor / effect suppression\n");
     // Thrower cue from the left, effect cue from the right 430 ms later.
@@ -670,8 +847,21 @@ struct DemoRun {
     std::vector<SoundClass> classes;
     std::vector<AbilityType> abilities;
     std::map<uint32_t, SoundEvent> chains;
+    std::map<uint32_t, float> chainWorldAngles;
+    std::map<uint32_t, float> chainFirstWorld;
     bool sawImpact = false;
     SoundEvent impact;
+    float impactWorldAngle = 0.0f;
+    float cameraYawMin = 0.0f;
+    float cameraYawMax = 0.0f;
+    bool sawCameraTurn = false;
+    // Smooth glide evidence: the largest per-tick bearing step, the total
+    // distance a single indicator travelled while the demo camera scanned, and
+    // how far the rendered bearing eased behind its measured target.
+    float maxGlideStep = 0.0f;
+    float maxGlideTravel = 0.0f;
+    float maxGlideLag = 0.0f;
+    float maxAnchorWorldDrift = 0.0f;
 };
 
 void runDemo(const Settings& s, double seconds, DemoRun& out) {
@@ -683,11 +873,18 @@ void runDemo(const Settings& s, double seconds, DemoRun& out) {
     out = DemoRun{};
     const double dt = 1.0 / 60.0;
     const int ticks = static_cast<int>(seconds * 60.0);
+    std::map<uint64_t, std::pair<float, float>> glideTrack; // prev angle, travel
     for (int i = 0; i < ticks; ++i) {
         now += dt;
         analyzer.process(ring, s, now, true);
         const RadarSnapshot& snap = analyzer.snapshot();
         if (snap.antiFlash.active) out.warningSeen = true;
+        if (!out.sawCameraTurn) {
+            out.cameraYawMin = out.cameraYawMax = snap.cameraYawDeg;
+            out.sawCameraTurn = true;
+        }
+        out.cameraYawMin = std::min(out.cameraYawMin, snap.cameraYawDeg);
+        out.cameraYawMax = std::max(out.cameraYawMax, snap.cameraYawDeg);
         for (const SoundEvent& e : snap.events) {
             if (std::find(out.classes.begin(), out.classes.end(), e.cls) == out.classes.end()) {
                 out.classes.push_back(e.cls);
@@ -698,10 +895,27 @@ void runDemo(const Settings& s, double seconds, DemoRun& out) {
             }
             if (e.cls == SoundClass::Ability && e.chainId != 0) {
                 out.chains[e.chainId] = e;
+                const float world = normDeg(e.angleDeg + snap.cameraYawDeg);
+                out.chainWorldAngles[e.chainId] = world;
+                auto ins = out.chainFirstWorld.emplace(e.chainId, world);
+                out.maxAnchorWorldDrift =
+                    std::max(out.maxAnchorWorldDrift, angleDelta(ins.first->second, world));
             }
             if (e.cls == SoundClass::Impact) {
                 out.sawImpact = true;
                 out.impact = e;
+                out.impactWorldAngle = normDeg(e.angleDeg + snap.cameraYawDeg);
+            }
+            out.maxGlideLag = std::max(out.maxGlideLag, angleDelta(e.angleDeg, e.glideAngleDeg));
+            auto it = glideTrack.find(e.id);
+            if (it == glideTrack.end()) {
+                glideTrack[e.id] = { e.glideAngleDeg, 0.0f };
+            } else {
+                const float step = angleDelta(it->second.first, e.glideAngleDeg);
+                out.maxGlideStep = std::max(out.maxGlideStep, step);
+                it->second.second += step;
+                out.maxGlideTravel = std::max(out.maxGlideTravel, it->second.second);
+                it->second.first = e.glideAngleDeg;
             }
         }
     }
@@ -743,16 +957,31 @@ void testDemoMode() {
     bool backCast = false;
     bool mergedOk = true;
     for (const auto& [id, e] : run.chains) {
-        (void)id;
         if (e.ability != AbilityType::Flash) continue;
         ++flashChains;
         mergedOk = mergedOk && e.castAnchor && e.abilityEffect && e.cls == SoundClass::Ability;
-        if (angleDelta(e.angleDeg, 20.0f) < 1.0f) frontCast = true;
-        if (angleDelta(e.angleDeg, 190.0f) < 1.0f) backCast = true;
+        const auto world = run.chainWorldAngles.find(id);
+        const float angle = world != run.chainWorldAngles.end() ? world->second : e.angleDeg;
+        if (angleDelta(angle, 20.0f) < 1.5f) frontCast = true;
+        if (angleDelta(angle, 190.0f) < 1.5f) backCast = true;
     }
     check(flashChains >= 2, "demo emits Flash cast anchors, got " + std::to_string(flashChains));
-    check(frontCast && backCast, "front and behind Flash anchors keep their cast angles");
+    check(frontCast && backCast, "front and behind Flash anchors keep their world cast angles");
     check(mergedOk, "every demo Flash anchor stayed at the thrower and merged its effect cue");
+
+    // The demo camera scans left/right so every indicator slides smoothly
+    // around the ring instead of sitting at a reprinted onset angle.
+    check(run.sawCameraTurn && run.cameraYawMax - run.cameraYawMin > 10.0f,
+          "demo camera scans far enough to show the glide");
+    check(run.maxGlideStep < 1.5f,
+          "demo indicators glide smoothly (max step " + std::to_string(run.maxGlideStep) + " deg)");
+    check(run.maxGlideTravel > 3.0f,
+          "demo indicators travel around the ring (max " + std::to_string(run.maxGlideTravel) + " deg)");
+    check(run.maxGlideLag > 0.3f && run.maxGlideLag < 5.0f,
+          "demo rendered bearing eases behind the scan (max lag " + std::to_string(run.maxGlideLag) + " deg)");
+    check(run.maxAnchorWorldDrift < 0.5f,
+          "demo anchors glide with the camera but stay fixed in world space (drift " +
+              std::to_string(run.maxAnchorWorldDrift) + " deg)");
 
     Settings allOn = s;
     allOn.abilityEnabled[static_cast<int>(AbilityType::Smoke)] = true;
@@ -761,8 +990,8 @@ void testDemoMode() {
     runDemo(allOn, 15.0, runAll);
     check(hasAbility(runAll, AbilityType::Smoke), "demo shows Smoke once its subclass toggle is on");
     check(hasClass(runAll, SoundClass::Impact), "demo shows Impact once its class toggle is on");
-    check(runAll.sawImpact && angleDelta(runAll.impact.angleDeg, 90.0f) < 10.0f,
-          "demo Impact indicator points at its own (90 deg) direction");
+    check(runAll.sawImpact && angleDelta(runAll.impactWorldAngle, 90.0f) < 10.0f,
+          "demo Impact indicator points at its own (90 deg) world direction");
 }
 
 // ---------------------------------------------------------------------------
@@ -952,6 +1181,7 @@ int main() {
     testClassifierProfiles();
     testGunshotAnchoringAndImpact();
     testDirectionPrecision();
+    testIndicatorGlide();
     testAbilityThrowerAnchor();
     testAntiFlash();
     testDemoMode();

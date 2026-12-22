@@ -79,6 +79,21 @@ private:
     // Rotation/inversion are applied.
     bool estimateDirection(const Settings& settings, float& outAngleDeg, float& outWeight) const;
 
+    // Normalised band-energy shares of the current frame. Returns false when
+    // the frame carries no usable energy. Used both to seed an event's profile
+    // and to match live frames to the indicator they belong to.
+    bool bandProfile(std::array<float, kBandCount>& out) const;
+
+    // Keeps each audible indicator's measured bearing locked to the live mix,
+    // so turning the camera slides the indicator instead of leaving it printed
+    // at the old angle. Only the newest matching event is steered per frame.
+    void trackLiveDirection(const Settings& settings, float frameDirAngle,
+                            bool hasFrameDir, bool freshOnset);
+
+    // Eases every event's rendered bearing toward its measured bearing along
+    // the shortest arc, at control-loop rate, for a continuous glide.
+    void advanceGlides(double dt);
+
     void analyzeFrame(const float* interleaved, const Settings& settings, double now);
     void synthesize(const Settings& settings, double now);
     void prune(double now, const Settings& settings);
@@ -130,6 +145,7 @@ private:
     // Ability origin chains (thrower anchor).
     std::vector<AbilityChain> chains_;
     uint32_t nextChainId_ = 1;
+    uint64_t nextEventId_ = 1;
 
     // Anti-flash warning state.
     AntiFlashState antiFlash_;
@@ -142,5 +158,6 @@ private:
     double lastNow_ = 0.0;
     uint32_t demoSeed_ = 0x9e3779b9u;
     int demoStep_ = 0;
+    float demoYaw_ = 0.0f;
     DemoPending demoPending_;
 };

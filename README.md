@@ -4,11 +4,17 @@ A native Windows directional sound radar for Valorant. It captures what your gam
 
 By default the overlay is a **transparent crosshair compass**: no disc, no box, no background, nothing over the crosshair. Only narrow coloured blocks with a precision needle and a glyph icon appear at the rim around the middle of the screen, one per sound, pointing toward where it came from. A classic opaque radar disc style is also available.
 
-New in **v1.2.0**:
+New in **v1.3.0**:
 
-- **Pinpoint blocks** — the directional blocks are now a few degrees wide instead of broad arcs. Each cue's half-width is measured from its own frame-to-frame spread (typically 1.5–3° on 7.1, ~3–5° on stereo), and a bright **precision needle** with a white-hot core and a rim arrow marks the exact bearing on every indicator. **Appearance → Indicators** adds a **Block width** slider (0.5×–3.0×, default 1.00× pinpoint) and a **Precision needle** toggle if you prefer a softer look.
+- **Gliding direction indicators** — indicators no longer sit at the bearing where they appeared. While a cue is still audible, its block, needle and icon **slide continuously around the compass** as the view turns, matching the live mix instead of being reprinted at a new angle. Each indicator keeps a stable identity and a spectral fingerprint from its onset; live frames are matched against that fingerprint so an unrelated sound cannot drag an older indicator. The measured bearing updates every analysis hop (10.7 ms) and the rendered bearing eases toward it along the shortest arc with a ~55 ms time constant, so motion stays continuous at the overlay's refresh rate and wraps smoothly through 0°/360°.
+- **Whole-ring rotation on 7.1** — in a discrete surround mix, a change in a playing source's bearing is the camera turning, so every visible indicator (including thrower anchors) rotates with it, while anchored blocks still keep their world direction. In stereo only the matched indicator follows the (folded) pan.
+- **Demo camera scan** — demo mode now simulates the camera slowly scanning left and right (±26°), so every demo indicator visibly glides around the ring without launching the game. World angles for the demo's Flash anchors and Impact cue are preserved.
+- No new settings: audio format, detection, anchoring, anti-flash, appearance, overlay, config files and presets are unchanged and fully compatible.
+
+Introduced in **v1.2.0** and still included:
+
+- **Pinpoint blocks** — the directional blocks are a few degrees wide instead of broad arcs. Each cue's half-width is measured from its own frame-to-frame spread (typically 1.5–3° on 7.1, ~3–5° on stereo), and a bright **precision needle** with a white-hot core and a rim arrow marks the exact bearing on every indicator. **Appearance → Indicators** adds a **Block width** slider (0.5×–3.0×, default 1.00× pinpoint) and a **Precision needle** toggle if you prefer a softer look.
 - **Sharper direction finding** — a cue's bearing is combined across every enabled band that carries it (within 25 dB of the loudest) and across its onset frames with an energy-weighted circular mean. 7.1 uses a power-weighted vector sum of the speaker geometry, so sounds between two speakers land on the true inter-speaker bearing; stereo now uses the inter-channel **amplitude** balance `(R − L)/(R + L)` instead of a squared-power ratio, which stops angled cues from overshooting. Gunshot muzzle averaging weights each band by its actual energy.
-- The **demo tour**, overlays, anchoring and anti-flash warning all use the new blocks and needles. Settings are backward compatible.
 
 Introduced in **v1.1.0** and still included:
 
@@ -77,7 +83,7 @@ With a true 7.1 mix, front-left, front-right, back-left, back-right, side channe
 
 ### Stereo limitation
 
-If the device only delivers stereo (the common case for headsets), front and back cannot be distinguished: both collapse to the same left/right pan. In that mode the app shows angles between −90° and +90° only and labels the preview `STEREO`. `Stereo` channel mode on a surround device deliberately folds left/right speakers together to emulate this. The anti-flash front-cone test needs 7.1 for the same reason.
+If the device only delivers stereo (the common case for headsets), front and back cannot be distinguished: both collapse to the same left/right pan. In that mode the app shows angles between −90° and +90° only and labels the preview `STEREO`. `Stereo` channel mode on a surround device deliberately folds left/right speakers together to emulate this. The anti-flash front-cone test and full-circle gliding need 7.1 for the same reason: in stereo the matched indicator can only slide along the left/right arc.
 
 ## What the radar shows
 
@@ -88,13 +94,24 @@ Two styles, switchable in **Appearance → Style**:
 
 Both styles draw the same data:
 
-- **Arcs / blocks** = detected sound transients, coloured by class (or ability subtype), sized by intensity, direction = measured angle, half-width = measured angular spread (a few degrees), fading over the configured lifetime. Newer sounds are brighter; merged repeats refresh the block.
-- **Precision needle** — a bright radial line with a white-hot core and an outward arrowhead on the rim at the exact bearing, drawn on every indicator so a narrow block reads as a pinpoint direction. Toggle in **Appearance → Indicators**. **Block width** scales the block itself 0.5×–3.0× (default 1.00×).
+- **Arcs / blocks** = detected sound transients, coloured by class (or ability subtype), sized by intensity, direction = measured angle, half-width = measured angular spread (a few degrees), fading over the configured lifetime. Newer sounds are brighter; merged repeats refresh the block. The block slides smoothly around the ring as the view turns while its sound is still audible.
+- **Precision needle** — a bright radial line with a white-hot core and an outward arrowhead on the rim at the exact bearing, drawn on every indicator so a narrow block reads as a pinpoint direction. Toggle in **Appearance → Indicators**. **Block width** scales the block itself 0.5×–3.0× (default 1.00×). Block, needle, icon and class letter all move together on the eased bearing.
 - **Icons** — Fortnite-style glyphs drawn on each indicator. Style **Coloured badge + dark glyph** (default) puts the glyph in a class-coloured round badge; **Glyph only (drop shadow)** draws the bare glyph with a soft shadow so the arc colour carries the class. **Icon size** scales them 0.6×–1.8×. Turn icons off in **Appearance → Icons**.
 - **F/R/B/L ticks** (F = front/up, R = right, B = back/down, L = left), optional 90° rotation and left/right inversion for setups where the image feels mirrored.
 - **Sweep** line for a radar feel (speed adjustable, can be turned off; in compass style it starts outside the crosshair area).
 - **Directional heat**: a faint glow that lingers in directions that recently carried sound, so you keep a short-term sense of where activity was.
 - **Class letters** (optional): `F` footstep, `G` gunshot, `R` reload, `A` ability, `?` unknown — useful alongside or instead of icons.
+
+### Gliding indicators
+
+Fortnite's sound indicators rotate around you as you move your view; Valoradar's now do the same, using only audio:
+
+- **Stable identity and fingerprint.** Every cue gets a stable ID and a normalised six-band spectral profile from its onset. Each analysis frame (10.7 ms hop) the live band profile and measured bearing are compared with the active indicators. The newest indicator whose profile matches (cosine similarity, with a relaxed test for decaying tails) is steered to the live bearing; repeated onsets of the same cue refresh its fingerprint. An unrelated sound has a different spectrum, so it does not drag older blocks — and a fresh onset is protected for two hops while it is being classified.
+- **Smooth shortest-arc glide.** The matched target is lightly smoothed per hop and the rendered bearing follows it with an exponential ease (time constant ~55 ms) along the shortest arc, advanced on every control tick. Wrapping through 0°/360° is continuous, and the renderer draws the eased bearing, so motion is smooth even between analysis frames.
+- **Camera turns on 7.1.** In a discrete multichannel mix, a source's speaker bearing changes as a rigid rotation when the camera turns. When the matched cue shifts, every other visible indicator and thrower anchor rotates by the same increment. Anchored blocks therefore stay pinned to their world direction while sliding around your ring with the view; the effect cue may drive rotation but never drags the thrower anchor to the detonation point.
+- **What happens when the sound stops.** Audio-only means there is no camera-orientation source independent of sound. A cue's indicator follows the live mix for as long as that cue is audible (including its tail), and in 7.1 any later playing cue's turn detection keeps rotating every visible indicator. Once a cue has completely stopped and nothing else is being tracked, its indicator holds its last bearing and fades over the indicator lifetime; it cannot know which way you turned after the sound ended.
+- **Stereo.** Stereo folds the pan onto a single left/right axis, so the matched indicator can only glide along that front arc; unrelated indicators do not rotate. Full-circle gliding needs **7.1 + spatial sound off**, like direction finding itself. Overlapping loud sounds can blur the live bearing while both are audible, since there is no source separation.
+- **See it without the game.** Demo mode simulates a camera scanning left and right (±26° over a 6.5 s period), so every cue slides around the ring while its world angle (Flash anchors, Impact) stays fixed.
 
 ### Sound classes
 
@@ -130,7 +147,7 @@ Real game audio is a mix of cues from different places; the direction that matte
 
 - **Gunshots point at the shooter.** The muzzle boom lives in the low and low-mid bands; the crack and bullet whiz are brighter and can smear toward another direction. The gunshot's angle is the energy-weighted circular mean of **muzzle bands 0..N** (default `N = 2`: Sub + Low + Mid; range 0–4). Turn *Gunshots point at the shooter* off to use the full-spectrum direction instead.
 - **Bullet whiz / impact is suppressed after a gunshot.** High-frequency-only transients arriving within **Impact suppression** (default 450 ms, range 100–1000 ms) of a gunshot are labelled `Impact` instead of a new sound. Because the `Bullet whiz / impact` class is off by default they do not draw a misleading second indicator; enable the class to see them at their own angle.
-- **Abilities point at the thrower.** The first cast cue of an ability anchors an indicator at the caster's direction. Later cues within the **Effect chain window** (default 900 ms, range 150–2500 ms) that match the same cast are merged into that anchor: the marker stays on the thrower and the chain is marked as having its effect merged. With **Suppress separate effect cues** on (default), effect cues (detonation, landing, blinding light) never draw at their own location. Turn it off to also draw the effect as a separate indicator; turn *Abilities point at the thrower* off to treat every cue as an independent sound.
+- **Abilities point at the thrower.** The first cast cue of an ability anchors an indicator at the caster's direction. Later cues within the **Effect chain window** (default 900 ms, range 150–2500 ms) that match the same cast are merged into that anchor: the marker stays on the thrower and the chain is marked as having its effect merged. With **Suppress separate effect cues** on (default), effect cues (detonation, landing, blinding light) never draw at their own location. Turn it off to also draw the effect as a separate indicator; turn *Abilities point at the thrower* off to treat every cue as an independent sound. Anchors glide with the camera like any indicator, staying at the thrower's world bearing rather than jumping to the effect.
 
 ### Pre-flash anti-flash warning
 
@@ -164,6 +181,7 @@ Because the cone test relies on knowing whether a sound is in front of or behind
 - **Sound classes**: enable/disable and colour each of the six classes; **Ability subclasses**: 12 individual toggles with All / Hide all / Default; **Origin anchoring**: shooter anchoring + muzzle band limit, impact suppression window, thrower anchoring, effect suppression and chain window.
 - Event merging by time window and angle, configurable lifetime and maximum indicator count.
 - **Pinpoint direction**: per-frame bearing from all active bands (multichannel power-weighted speaker vector sum, or stereo amplitude balance), accumulated with an energy-weighted circular mean across the onset and deferred frames; block half-width comes from the measured frame-to-frame spread.
+- **Gliding indicators**: stable per-cue IDs and onset spectral profiles; the live mix steers the matching indicator's bearing while it is audible, shortest-arc exponential easing renders the motion, and on 7.1 detected camera turns rotate the whole ring. No camera or game-memory access is involved.
 - Directional heat map with adjustable strength and optional 90° rotation + L/R invert.
 
 **Anti-Flash**
@@ -187,11 +205,11 @@ Because the cone test relies on knowing whether a sound is in front of or behind
 - Settings auto-save on exit and on demand; Reload settings; Reset everything; Open config folder.
 
 **Demo mode**
-- Runs a looping synthetic tour that covers every sound class, ability subtype, shooter/thrower anchoring and a flash cast that exercises the real anti-flash trigger — so you can evaluate the look and tune settings without launching the game or capturing audio.
+- Runs a looping synthetic tour that covers every sound class, ability subtype, shooter/thrower anchoring and a flash cast that exercises the real anti-flash trigger — so you can evaluate the look and tune settings without launching the game or capturing audio. A simulated camera scans left and right (±26°) so indicators visibly glide around the compass, and the demo still verifies Flash anchor and Impact world angles.
 
 ## Settings file
 
-`%APPDATA%\Valoradar\settings.json` stores everything. v1.2.0 adds `radar.indicatorWidth` (0.5–3.0, default 1.0) and `radar.indicatorNeedle` (default true). v1.1.0 added:
+`%APPDATA%\Valoradar\settings.json` stores everything. v1.3.0 adds no new keys (gliding is always on and needs no configuration). v1.2.0 added `radar.indicatorWidth` (0.5–3.0, default 1.0) and `radar.indicatorNeedle` (default true). v1.1.0 added:
 
 | Section | Keys |
 | --- | --- |
@@ -234,7 +252,7 @@ The result is `build\Valoradar.exe` (or `build\Release\Valoradar.exe` for the MS
 .\build\ValoradarTests.exe
 ```
 
-Expected output ends with `176 checks, 0 failed`.
+Expected output ends with `199 checks, 0 failed`.
 
 ## Files
 
@@ -249,9 +267,10 @@ Expected output ends with `176 checks, 0 failed`.
 2. `Analyzer::process` drains the ring on the UI/overlay thread, keeps a sliding 2048-sample window per channel, and advances by 512 samples per hop. Each channel gets a windowed FFT; power is summed into the six bands.
 3. For every band the direction is computed from speaker geometry: the power-weighted vector sum of the speaker unit vectors for multichannel layouts (from the channel mask), or the left/right inter-channel amplitude balance `(R − L)/(R + L)` for stereo. Rotate/invert are applied here.
 4. An adaptive per-band baseline tracks the noise floor. When a band jumps above the baseline by a sensitivity-scaled margin, exceeds the noise gate and shows positive flux, an onset is queued and classified two hops later so its full envelope is available. Across the onset and deferred frames a per-frame direction is estimated from every enabled band within 25 dB of the loudest (multichannel: per-channel power vectors; stereo: summed L/R amplitudes), then combined into one bearing with an energy-weighted circular mean. The mean resultant length gives the angular spread that sizes the rendered block (clamped narrow: 1.5–5° multichannel, 2.8–9° stereo). The classifier (`classifier.cpp`) extracts spectral features — centroid, flatness, low/high/air energy ratios, peak level — and routes the cue to Footstep, Gunshot, Reload, Impact, Unknown, or Ability (matched to the nearest of 11 ability profiles, else Generic).
-5. Events are spawned or merged in `spawnOrMerge`, subject to `classEnabled` / `abilityEnabled`. Gunshots compute their angle from the muzzle bands and remember it so shorter impacts within the suppression window are labelled `Impact` instead of spawning a fresh gunshot. Ability cues maintain a chain: the first cast cue anchors the event, later matching cues inside the chain window refresh that anchor and mark the effect as merged (or spawn an effect event when suppression is off).
-6. A flash-like cast (or effect, depending on `antiFlashTriggerOnCast`) checks the front cone around 0° and raises `AntiFlashState` with the cue angle, lead time and pulse sequence. `publishAntiFlash` expires it after its lead time.
-7. Events fade over their lifetime and are drawn by the same code in two renderers: Dear ImGui's draw list for the preview, and GDI+ into 32-bpp premultiplied ARGB bitmaps pushed to layered windows with `UpdateLayeredWindow` — the radar overlay and the anti-flash banner/edge-glow window (which is shown only while a warning is active).
+5. Events are spawned or merged in `spawnOrMerge`, subject to `classEnabled` / `abilityEnabled`; each gets a monotonically increasing stable ID and a normalised band-energy profile. Gunshots compute their angle from the muzzle bands and remember it so shorter impacts within the suppression window are labelled `Impact` instead of spawning a fresh gunshot. Ability cues maintain a chain: the first cast cue anchors the event, later matching cues inside the chain window refresh that anchor and mark the effect as merged (or spawn an effect event when suppression is off).
+6. Every analysis frame, `trackLiveDirection` computes the live band profile and bearing. Each active indicator with a non-zero profile is scored by cosine similarity (plus an energy-containment relaxation for decaying tails) and filtered by anchoring rules; the newest matching indicator is pulled toward the live bearing with light hop-rate smoothing. Because a camera turn rotates a discrete 7.1 mix rigidly, the same increment is applied to every other visible indicator and anchor chain. On each control tick, `advanceGlides` eases every rendered bearing toward its measured bearing along the shortest arc with exponential smoothing (τ = 55 ms); the renderers draw that eased bearing, so the block, needle, icon and label slide together. Demo mode feeds the same glide with a simulated camera yaw instead of audio.
+7. A flash-like cast (or effect, depending on `antiFlashTriggerOnCast`) checks the front cone around 0° and raises `AntiFlashState` with the cue angle, lead time and pulse sequence. `publishAntiFlash` expires it after its lead time.
+8. Events fade over their lifetime and are drawn by the same code in two renderers: Dear ImGui's draw list for the preview, and GDI+ into 32-bpp premultiplied ARGB bitmaps pushed to layered windows with `UpdateLayeredWindow` — the radar overlay and the anti-flash banner/edge-glow window (which is shown only while a warning is active).
 
 No game process is opened, no memory is read and no network traffic is generated — the app only listens to the Windows audio render endpoint.
 
@@ -260,7 +279,8 @@ No game process is opened, no memory is read and no network traffic is generated
 - **Loopback captures everything** played on that device: game, music, voice chat, browser. Mute music and chat for clean cues. Other people's voice chat in Valorant is *not* positional and will appear as extra sound.
 - **Exclusive fullscreen covers the overlay.** Run Valorant in Borderless / Windowed Fullscreen so the topmost layered windows can draw over it.
 - **Stereo cannot resolve front/back**; see above. Some games downmix their own audio to stereo even on 7.1 Windows configurations — if all channels light up identically, the game is not outputting surround. The anti-flash front-cone test needs true 360° direction to avoid warning on rear flashes.
-- **Classification and anchoring are heuristics** and may mislabel or mis-anchor, especially with music, voice chat or overlapping sounds. Disable classes/subtypes you do not trust, or turn classification off. The anti-flash warning is audio-only and not a screen reader — it can only fire when a flash cast cue is actually audible before the effect.
+- **Gliding needs a playing cue.** There is no camera or game-memory source, so an indicator can only follow a turn while its sound (or, on 7.1, some other matched playing sound) is audible. Once a cue has fully stopped, its indicator has no way to know which way you turned afterwards; it holds its last bearing and fades. Brief one-shot cues glide during their short audible tail only. Full-circle gliding also needs 7.1 with spatial sound off; stereo glides along the left/right arc only.
+- **Classification and anchoring are heuristics** and may mislabel or mis-anchor, especially with music, voice chat or overlapping sounds. Disable classes/subtypes you do not trust, or turn classification off. The anti-flash warning is audio-only and not a screen reader — it can only fire when a flash cast cue is actually audible before the effect. Live bearing tracking is also a heuristic: loud overlapping cues can blend the measured direction, and a moving source can look like a small camera turn.
 - **Overlay over anti-cheat games:** the overlays are ordinary external topmost windows and do not inject into or hook the game. Riot's third-party policy still applies to overlays in general — use at your own discretion; this project is not affiliated with or endorsed by Riot Games. Valorant is a trademark of Riot Games, Inc.
 - Peak level is uncalibrated band power in dB, useful for comparing loudness rather than as dBFS.
 - The control window is rendered with Direct3D 11 (WARP software fallback is used automatically if no hardware device is available).

@@ -31,6 +31,17 @@ float angleDelta(float a, float b) {
     return d > 180.0f ? 360.0f - d : d;
 }
 
+// Signed shortest-arc difference from `from` to `to`, in (-180, 180].
+float signedAngleDelta(float to, float from) {
+    float d = normDeg(to - from);
+    if (d > 180.0f) d -= 360.0f;
+    return d;
+}
+
+// Time constant of the rendered bearing glide. Short enough to feel locked to
+// the crosshair, long enough that a hop-rate update never reads as a reprint.
+constexpr float kGlideTau = 0.055f;
+
 // Circular mean of the band directions up to maxBand, weighted by each
 // band's total linear energy (per-bin power times the number of bins so wide
 // bands count in proportion to the energy they actually carry). Bands without
@@ -194,10 +205,12 @@ void Analyzer::reset() {
     lastGunshotValid_ = false;
     chains_.clear();
     nextChainId_ = 1;
+    nextEventId_ = 1;
     antiFlash_ = AntiFlashState{};
     antiFlashSeqTime_ = -10.0;
     pendingOnset_ = PendingOnset{};
     demoStep_ = 0;
+    demoYaw_ = 0.0f;
     demoPending_ = DemoPending{};
     snap_ = RadarSnapshot{};
     snap_.sampleRate = sampleRate_;
@@ -361,6 +374,127 @@ bool Analyzer::estimateDirection(const Settings& settings, float& outAngleDeg, f
     return true;
 }
 
+bool Analyzer::bandProfile(std::array<float, kBandCount>& out) const {
+    out.fill(0.0f);
+    float total = 0.0f;
+    for (int b = 0; b < kBandCount; ++b) {
+        const float db = clampf(bandDb_[static_cast<size_t>(b)], -120.0f, 60.0f);
+        const float energy = std::pow(10.0f, db / 10.0f) * std::max(1.0f, bandBins_[static_cast<size_t>(b)]);
+        out[static_cast<size_t>(b)] = energy;
+        total += energy;
+    }
+    if (!(total > 1e-20f)) return false;
+    for (float& v : out) v /= total;
+    return true;
+}
+
+void Analyzer::trackLiveDirection(const Settings& settings, float frameDirAngle,
+                                  bool hasFrameDir, bool freshOnset) {
+    if (!hasFrameDir) return;
+    std::array<float, kBandCount> live{};
+    if (!bandProfile(live)) return;
+    float liveNormSq = 0.0f;
+    for (float v : live) liveNormSq += v * v;
+    const float liveNorm = std::sqrt(liveNormSq);
+    if (!(liveNorm > 1e-6f)) return;
+
+    SoundEvent* best = nullptr;
+    for (SoundEvent& e : snap_.events) {
+        float evNormSq = 0.0f;
+        float dot = 0.0f;
+        for (int b = 0; b < kBandCount; ++b) {
+            const float p = e.profile[static_cast<size_t>(b)];
+            evNormSq += p * p;
+            dot += p * live[static_cast<size_t>(b)];
+        }
+        if (!(evNormSq > 1e-12f)) continue; // demo/synthetic events never match live audio
+        const float sim = dot / (std::sqrt(evNormSq) * liveNorm);
+
+        // Decaying tails shed their high bands, so a strict cosine test would
+        // stop tracking halfway through a gunshot. A live frame whose energy
+        // sits inside the onset's active bands still belongs to the same sound.
+        bool relaxed = false;
+        if (sim < 0.82f) {
+            float outside = 0.0f;
+            for (int b = 0; b < kBandCount; ++b) {
+                if (e.profile[static_cast<size_t>(b)] < 0.03f) {
+                    outside += live[static_cast<size_t>(b)];
+                }
+            }
+            relaxed = outside <= 0.12f;
+            if (!relaxed) continue;
+        }
+        // A loose match during a fresh onset is more likely the new sound than
+        // the old one; let its own event take over in a couple of hops.
+        if (freshOnset && relaxed) continue;
+
+        // A thrower anchor keeps the cast bearing; later effect audio must not
+        // drag it to the detonation position. Before the effect merges, follow
+        // only small continuous changes (the cast sound panning with a turn).
+        if (e.castAnchor && settings.abilityThrowerAnchor && e.abilityEffect) continue;
+
+        // Newest matching cue wins: repeated footsteps should not drag older
+        // blocks, and a sustained source only ever has one current event.
+        if (!best || e.born > best->born || (e.born == best->born && e.id > best->id)) {
+            best = &e;
+        }
+    }
+    if (!best) return;
+
+    float target = frameDirAngle;
+    if (best->cls == SoundClass::Gunshot && settings.gunshotShooterOnly) {
+        float muzzle = 0.0f;
+        if (averageBandAngle(bandAngle_, bandValid_, bandDb_, bandBins_,
+                             std::clamp(settings.gunshotDirBandMax, 0, kBandCount - 1),
+                             muzzle)) {
+            target = muzzle;
+        }
+    }
+
+    const float diff = signedAngleDelta(target, best->angleDeg);
+    const bool anchor = best->castAnchor && settings.abilityThrowerAnchor;
+    const float maxStep = anchor ? 12.0f : 30.0f;
+    if (std::fabs(diff) > maxStep) return;
+
+    // Light target smoothing removes hop-rate jitter. The render-side glide
+    // supplies the visible continuous motion between analysis frames.
+    const float step = diff * 0.65f;
+    best->angleDeg = normDeg(best->angleDeg + step);
+
+    // In a discrete multichannel mix a change in a playing source's speaker
+    // bearing is a camera turn, so every other visible bearing (anchored
+    // abilities included) turns with it. Stereo's folded pan law is not a
+    // linear angle, so it only steers the matched indicator.
+    if (multi_) {
+        for (SoundEvent& e : snap_.events) {
+            if (&e == best) continue;
+            e.angleDeg = normDeg(e.angleDeg + step);
+        }
+        for (AbilityChain& c : chains_) c.angleDeg = normDeg(c.angleDeg + step);
+    }
+}
+
+void Analyzer::advanceGlides(double dt) {
+    if (!(dt > 0.0)) return;
+    const float k = 1.0f - std::exp(-static_cast<float>(dt) / kGlideTau);
+    for (SoundEvent& e : snap_.events) {
+        const float diff = signedAngleDelta(e.angleDeg, e.glideAngleDeg);
+        if (std::fabs(diff) < 0.01f) {
+            e.glideAngleDeg = e.angleDeg;
+        } else {
+            e.glideAngleDeg = normDeg(e.glideAngleDeg + diff * k);
+        }
+    }
+}
+
+// Demo camera: a slow, deterministic left/right scan so indicators visibly
+// glide around the ring the way they do in game when the player turns.
+float demoCameraYaw(double now) {
+    constexpr double kPeriod = 6.5;
+    constexpr float kAmplitude = 26.0f;
+    return kAmplitude * std::sin(2.0 * kPi * now / kPeriod);
+}
+
 namespace demo {
 
 struct Step {
@@ -453,6 +587,8 @@ void Analyzer::pruneChains(double now, const Settings& settings) {
 
 bool Analyzer::spawnOrMerge(const SoundEvent& raw, const Settings& settings, double now) {
     if (!eventVisible(settings, raw.cls, raw.ability)) return false;
+    float rawProfileNorm = 0.0f;
+    for (float v : raw.profile) rawProfileNorm += v * v;
     for (auto& existing : snap_.events) {
         if (existing.cls != raw.cls) continue;
         if (raw.chainId != 0 && existing.chainId != raw.chainId) continue;
@@ -463,13 +599,25 @@ bool Analyzer::spawnOrMerge(const SoundEvent& raw, const Settings& settings, dou
             existing.loudnessDb = std::max(existing.loudnessDb, raw.loudnessDb);
             existing.born = now;
             existing.cls = raw.cls;
+            // Keep the live tracker current when a repeated onset refreshes
+            // the same cue (footstep cadence, gunfire bursts).
+            if (rawProfileNorm > 1e-12f) {
+                for (int b = 0; b < kBandCount; ++b) {
+                    existing.profile[static_cast<size_t>(b)] =
+                        existing.profile[static_cast<size_t>(b)] * 0.7f +
+                        raw.profile[static_cast<size_t>(b)] * 0.3f;
+                }
+            }
             if (raw.cls == SoundClass::Ability) existing.ability = raw.ability;
             existing.castAnchor = existing.castAnchor || raw.castAnchor;
             existing.abilityEffect = existing.abilityEffect || raw.abilityEffect;
             return false;
         }
     }
-    snap_.events.push_back(raw);
+    SoundEvent added = raw;
+    added.id = nextEventId_++;
+    added.glideAngleDeg = added.angleDeg;
+    snap_.events.push_back(added);
     snap_.totalEvents++;
     return true;
 }
@@ -505,6 +653,8 @@ void Analyzer::refreshAnchor(AbilityChain& chain, const SoundEvent& cue, const S
         fresh.chainId = chain.id;
         fresh.born = now;
         fresh.uncertaintyDeg = std::max(cue.uncertaintyDeg, 3.0f);
+        fresh.id = nextEventId_++;
+        fresh.glideAngleDeg = fresh.angleDeg;
         snap_.events.push_back(fresh);
         snap_.totalEvents++;
     }
@@ -520,7 +670,8 @@ void Analyzer::updateDemoPending(const Settings& settings, double now) {
 
     SoundEvent cue;
     cue.born = now;
-    cue.angleDeg = pending.effectAngle;
+    const float effectDisplay = normDeg(pending.effectAngle - demoYaw_);
+    cue.angleDeg = effectDisplay;
     cue.cls = SoundClass::Ability;
     cue.ability = pending.type;
     cue.intensity = 0.82f;
@@ -529,7 +680,7 @@ void Analyzer::updateDemoPending(const Settings& settings, double now) {
     cue.stereo = false;
     refreshAnchor(*it, cue, settings, now);
     if (isFlashLike(pending.type, settings)) {
-        triggerAntiFlash(it->angleDeg, pending.effectAngle, now, settings);
+        triggerAntiFlash(it->angleDeg, effectDisplay, now, settings);
     }
     if (!settings.abilitySuppressEffects) {
         SoundEvent extra = cue;
@@ -583,8 +734,9 @@ void Analyzer::synthesize(const Settings& settings, double now) {
     if (!step) return;
 
     SoundEvent e;
-    e.angleDeg = normDeg(step->angle + static_cast<float>(demoSeed_ % 17u) - 8.0f);
-    if (step->cls == SoundClass::Ability && step->hasEffect) e.angleDeg = step->angle;
+    float worldAngle = normDeg(step->angle + static_cast<float>(demoSeed_ % 17u) - 8.0f);
+    if (step->cls == SoundClass::Ability && step->hasEffect) worldAngle = step->angle;
+    e.angleDeg = normDeg(worldAngle - demoYaw_);
     e.uncertaintyDeg = 2.5f;
     e.intensity = 0.55f + static_cast<float>((demoSeed_ >> 8) % 45) / 100.0f;
     e.loudnessDb = -34.0f + static_cast<float>((demoSeed_ >> 12) % 18);
@@ -831,9 +983,17 @@ void Analyzer::analyzeFrame(const float* interleaved, const Settings& settings, 
                 accumulatePendingDirection();
             }
         } else {
+            std::array<float, kBandCount> profile{};
+            if (bandProfile(profile)) e.profile = profile;
             handleEvent(e, settings, now);
         }
     }
+
+    // Follow the live mix: when a playing cue pans as the camera turns, its
+    // newest matching indicator glides to the new bearing instead of staying
+    // printed at the onset angle.
+    const bool freshOnset = bestBand >= 0 || pendingOnset_.active;
+    trackLiveDirection(settings, frameDirAngle, hasFrameDir, freshOnset);
 
     // Heat: directional glow, accumulated per band above the gate.
     for (int b = 0; b < kBandCount; ++b) {
@@ -920,6 +1080,8 @@ Features Analyzer::frameFeatures() const {
 void Analyzer::finalizePendingOnset(const Settings& settings, double now) {
     SoundEvent e = pendingOnset_.event;
     const Features f = frameFeatures();
+    std::array<float, kBandCount> profile{};
+    if (bandProfile(profile)) e.profile = profile;
 
     // Combine the direction votes of the onset frame and the deferred frames.
     // The circular mean cancels frame-to-frame jitter, and the mean resultant
@@ -1031,14 +1193,29 @@ void Analyzer::process(SampleRing& ring, const Settings& settings, double now, b
         pending_.clear();
         pendingFrames_ = 0;
         pendingOnset_ = PendingOnset{};
+
+        // Simulated camera scan: fixed world sounds shift the opposite way in
+        // listener space, which is exactly the glide the live tracker produces
+        // when the player turns. Existing indicators slide, not reprint.
+        const float yaw = demoCameraYaw(now);
+        const float turn = yaw - demoYaw_;
+        if (turn != 0.0f) {
+            for (SoundEvent& e : snap_.events) e.angleDeg = normDeg(e.angleDeg - turn);
+            for (AbilityChain& c : chains_) c.angleDeg = normDeg(c.angleDeg - turn);
+        }
+        demoYaw_ = yaw;
+        snap_.cameraYawDeg = demoYaw_;
+
         decayHeat(dt);
         updateDemoPending(settings, now);
         synthesize(settings, now);
         pruneChains(now, settings);
         prune(now, settings);
+        advanceGlides(dt);
         publishAntiFlash(now);
         return;
     }
+    snap_.cameraYawDeg = 0.0f;
 
     const size_t stride = static_cast<size_t>(channels_);
     size_t avail = ring.available();
@@ -1072,5 +1249,6 @@ void Analyzer::process(SampleRing& ring, const Settings& settings, double now, b
     if (!processed) decayHeat(dt);
     pruneChains(now, settings);
     prune(now, settings);
+    advanceGlides(dt);
     publishAntiFlash(now);
 }

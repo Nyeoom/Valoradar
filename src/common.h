@@ -79,10 +79,16 @@ inline const char* abilityTypeName(AbilityType a) {
 }
 
 struct SoundEvent {
+    uint64_t id = 0;              // stable per-indicator identity (live bearing tracking)
     float angleDeg = 0.0f;        // 0 = front, 90 = right, 180 = back, 270 = left
+    float glideAngleDeg = 0.0f;   // rendered bearing; eases toward angleDeg so turns glide
     float uncertaintyDeg = 3.0f;  // half-width of the rendered block (measured spread)
     float intensity = 0.0f;       // 0..1, drives size and opacity
     float loudnessDb = -90.0f;
+    // Normalised band-energy profile captured at the onset. Live frames are
+    // matched against it so only the sound that is still playing steers this
+    // indicator when the player turns (0 = synthetic/demo event, never matched).
+    std::array<float, kBandCount> profile{};
     SoundClass cls = SoundClass::Unknown;
     AbilityType ability = AbilityType::Generic;
     bool castAnchor = false;      // ability origin (thrower) anchor, not the effect location
@@ -114,6 +120,10 @@ struct RadarSnapshot {
     int channels = 0;
     bool multichannel = false;
     bool captureActive = false;
+    // Demo only: the simulated camera has turned this many degrees to the
+    // right, so world bearing = event bearing + cameraYawDeg. Live bearings are
+    // already relative to the listener, so this stays 0 outside demo mode.
+    float cameraYawDeg = 0.0f;
 };
 
 struct DeviceInfo {
