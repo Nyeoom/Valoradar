@@ -204,7 +204,7 @@ void drawHeader(App& app) {
     ImGui::SameLine();
     ImGui::TextDisabled("VALORANT AUDIO VECTOR");
     ImGui::SameLine(ImGui::GetWindowWidth() - 74.0f * app.uiScale);
-    ImGui::TextDisabled("v1.1");
+    ImGui::TextDisabled("v1.2");
 
     bool running = app.capture.running();
     ImGui::TextColored(running ? kGreen : kTextDim, running ? "● LIVE" : "● IDLE");
@@ -686,6 +686,14 @@ void drawAppearanceTab(App& app) {
     ImGui::Checkbox("Class letters", &s.labels);
     hint("Draw the sound class letter (F, G, R, A) inside each indicator wedge.");
 
+    section("INDICATORS");
+    ImGui::Checkbox("Precision needle", &s.indicatorNeedle);
+    hint("Bright radial needle and rim arrow at the exact measured bearing, drawn on every indicator "
+         "so direction reads as a pinpoint regardless of block width.");
+    sliderFloat("Block width", &s.indicatorWidth, 0.5f, 3.0f, "%.2fx", w);
+    hint("Scales the width of the sound blocks (wedges). 1.00x is the pinpoint default (a few degrees "
+         "wide, derived from the measured spread). Widen it for a softer general-direction look.");
+
     section("ICONS");
     ImGui::Checkbox("Sound icons", &s.icons);
     hint("Fortnite-style glyph on every indicator: footstep, gunshot, reload, and a distinct icon "
@@ -741,6 +749,8 @@ void drawAppearanceTab(App& app) {
         s.icons = def.icons;
         s.iconStyle = def.iconStyle;
         s.iconScale = def.iconScale;
+        s.indicatorWidth = def.indicatorWidth;
+        s.indicatorNeedle = def.indicatorNeedle;
         s.heat = def.heat;
         s.heatStrength = def.heatStrength;
         s.invertLR = def.invertLR;
@@ -961,12 +971,13 @@ void drawAboutTab(App&) {
     ImGui::PushFont(g_title);
     ImGui::TextColored(kAccent, "VALORADAR");
     ImGui::PopFont();
-    ImGui::TextDisabled("Real-time directional audio overlay for Windows. Version 1.1.0.");
+    ImGui::TextDisabled("Real-time directional audio overlay for Windows. Version 1.2.0.");
 
     section("HOW IT WORKS");
     ImGui::BulletText("WASAPI loopback captures the selected render device as float PCM.");
     ImGui::BulletText("2048-point FFT per channel, 512-sample hop (43 ms window, 10.7 ms update).");
-    ImGui::BulletText("Per-band energy drives direction: discrete speaker mapping for 5.1/7.1, inter-channel level for stereo.");
+    ImGui::BulletText("Per-band energy drives direction: discrete speaker mapping for 5.1/7.1, inter-channel amplitude balance for stereo.");
+    ImGui::BulletText("A cue's bearing merges all active bands and onset frames; a centre needle and narrow block show it.");
     ImGui::BulletText("Adaptive noise floor plus spectral flux triggers one indicator per transient.");
     ImGui::BulletText("Classifier labels Footstep, Gunshot, Reload, Ability, Impact and Unknown; each gets a distinct icon.");
     ImGui::BulletText("Ability subtypes: Flash, Blind, Pull, Smoke, Molly, Concuss, Reveal, Heal, Barrier, Slow, Mobility, Generic.");

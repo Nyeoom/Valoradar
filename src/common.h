@@ -80,7 +80,7 @@ inline const char* abilityTypeName(AbilityType a) {
 
 struct SoundEvent {
     float angleDeg = 0.0f;        // 0 = front, 90 = right, 180 = back, 270 = left
-    float uncertaintyDeg = 12.0f; // half-width of the rendered wedge
+    float uncertaintyDeg = 3.0f;  // half-width of the rendered block (measured spread)
     float intensity = 0.0f;       // 0..1, drives size and opacity
     float loudnessDb = -90.0f;
     SoundClass cls = SoundClass::Unknown;
@@ -176,6 +176,8 @@ struct Settings {
     bool icons = true;         // draw the sound icon on each indicator
     int iconStyle = 0;         // 0 = coloured badge + dark glyph, 1 = glyph only
     float iconScale = 1.0f;
+    float indicatorWidth = 1.0f;   // scales the rendered block width; 1.0 = pinpoint default
+    bool indicatorNeedle = true;   // bright centre needle + rim arrow at the exact angle
     bool heat = false;
     float heatStrength = 0.55f;
     bool invertLR = false;

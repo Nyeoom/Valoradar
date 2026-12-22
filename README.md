@@ -1,10 +1,16 @@
 # Valoradar
 
-A native Windows directional sound radar for Valorant. It captures what your game plays through your speakers or headset, works out **which direction** each notable sound comes from, labels **what kind of sound it is**, and shows it as a Fortnite-style compass of fading sound arcs and icons around your crosshair — fully transparent, click-through, and drawn on top of the game — plus a live preview and full control panel in a regular desktop window.
+A native Windows directional sound radar for Valorant. It captures what your game plays through your speakers or headset, works out **which direction** each notable sound comes from, labels **what kind of sound it is**, and shows it as a Fortnite-style compass of narrow fading sound blocks and icons around your crosshair — fully transparent, click-through, and drawn on top of the game — plus a live preview and full control panel in a regular desktop window.
 
-By default the overlay is a **transparent crosshair compass**: no disc, no box, no background, nothing over the crosshair. Only coloured arcs with a glyph icon appear at the rim around the middle of the screen, one per sound, pointing toward where it came from. A classic opaque radar disc style is also available.
+By default the overlay is a **transparent crosshair compass**: no disc, no box, no background, nothing over the crosshair. Only narrow coloured blocks with a precision needle and a glyph icon appear at the rim around the middle of the screen, one per sound, pointing toward where it came from. A classic opaque radar disc style is also available.
 
-New in **v1.1.0**:
+New in **v1.2.0**:
+
+- **Pinpoint blocks** — the directional blocks are now a few degrees wide instead of broad arcs. Each cue's half-width is measured from its own frame-to-frame spread (typically 1.5–3° on 7.1, ~3–5° on stereo), and a bright **precision needle** with a white-hot core and a rim arrow marks the exact bearing on every indicator. **Appearance → Indicators** adds a **Block width** slider (0.5×–3.0×, default 1.00× pinpoint) and a **Precision needle** toggle if you prefer a softer look.
+- **Sharper direction finding** — a cue's bearing is combined across every enabled band that carries it (within 25 dB of the loudest) and across its onset frames with an energy-weighted circular mean. 7.1 uses a power-weighted vector sum of the speaker geometry, so sounds between two speakers land on the true inter-speaker bearing; stereo now uses the inter-channel **amplitude** balance `(R − L)/(R + L)` instead of a squared-power ratio, which stops angled cues from overshooting. Gunshot muzzle averaging weights each band by its actual energy.
+- The **demo tour**, overlays, anchoring and anti-flash warning all use the new blocks and needles. Settings are backward compatible.
+
+Introduced in **v1.1.0** and still included:
 
 - **Sound-class icons** — every trigger draws a distinct glyph: footstep, gunshot, reload, bullet whiz/impact, and a dedicated icon per ability subtype (flash, blind, pull, smoke, molly, concuss, reveal, heal, barrier, slow, mobility, generic). Two styles: coloured badge + dark glyph, or glyph only with a drop shadow.
 - **Ability sub-classification** — abilities are labelled into 12 subtypes, each individually toggleable and recolourable. `Smoke` and `Impact` are hidden by default.
@@ -67,7 +73,7 @@ The quality of direction finding depends entirely on how many channels the game 
 3. In Valorant choose the matching audio device and any in-game setting that outputs surround (or leave it on automatic).
 4. In the app, **Audio → Channel mode** can stay on **Auto**: 4+ channel devices use the full-circle speaker mapping, stereo devices use left/right.
 
-With a true 7.1 mix, front-left, front-right, back-left, back-right, side channels and centre each map to an angle; per-band energy across the speakers gives a vector whose direction is drawn on the radar. The **Audio** tab shows every captured channel (FL, FR, FC, LFE, BL, BR, SL, SR) with live level meters so you can confirm the surround mix is arriving.
+With a true 7.1 mix, front-left, front-right, back-left, back-right, side channels and centre each map to an angle; the power-weighted vector across active bands gives a bearing that draws inside the speaker circle between those channels, not just on discrete speaker slots. The **Audio** tab shows every captured channel (FL, FR, FC, LFE, BL, BR, SL, SR) with live level meters so you can confirm the surround mix is arriving.
 
 ### Stereo limitation
 
@@ -77,12 +83,13 @@ If the device only delivers stereo (the common case for headsets), front and bac
 
 Two styles, switchable in **Appearance → Style**:
 
-- **Crosshair compass (default)** — completely transparent. No disc, no background, no centre marker. Each sound is an arc hugging the rim of an invisible circle around the crosshair with its icon on the rim; faint optional guide rings help orientation. This is the Fortnite-like look.
+- **Crosshair compass (default)** — completely transparent. No disc, no background, no centre marker. Each sound is a thin block hugging the rim of an invisible circle around the crosshair with its icon on the rim; faint optional guide rings help orientation. This is the Fortnite-like look.
 - **Disc** — the classic radar: translucent filled circle, rings, sweep, centre arrow. Position it in a corner or anywhere else.
 
 Both styles draw the same data:
 
-- **Arcs / wedges** = detected sound transients, coloured by class (or ability subtype), sized by intensity, direction = angle, half-width = uncertainty, fading over the configured lifetime. Newer sounds are brighter; merged repeats refresh the arc.
+- **Arcs / blocks** = detected sound transients, coloured by class (or ability subtype), sized by intensity, direction = measured angle, half-width = measured angular spread (a few degrees), fading over the configured lifetime. Newer sounds are brighter; merged repeats refresh the block.
+- **Precision needle** — a bright radial line with a white-hot core and an outward arrowhead on the rim at the exact bearing, drawn on every indicator so a narrow block reads as a pinpoint direction. Toggle in **Appearance → Indicators**. **Block width** scales the block itself 0.5×–3.0× (default 1.00×).
 - **Icons** — Fortnite-style glyphs drawn on each indicator. Style **Coloured badge + dark glyph** (default) puts the glyph in a class-coloured round badge; **Glyph only (drop shadow)** draws the bare glyph with a soft shadow so the arc colour carries the class. **Icon size** scales them 0.6×–1.8×. Turn icons off in **Appearance → Icons**.
 - **F/R/B/L ticks** (F = front/up, R = right, B = back/down, L = left), optional 90° rotation and left/right inversion for setups where the image feels mirrored.
 - **Sweep** line for a radar feel (speed adjustable, can be turned off; in compass style it starts outside the crosshair area).
@@ -156,6 +163,7 @@ Because the cone test relies on knowing whether a sound is in front of or behind
 - Adaptive per-band noise floor, sensitivity, noise gate, spectral-flux onset test with deferred classification so the cue's full envelope is measured.
 - **Sound classes**: enable/disable and colour each of the six classes; **Ability subclasses**: 12 individual toggles with All / Hide all / Default; **Origin anchoring**: shooter anchoring + muzzle band limit, impact suppression window, thrower anchoring, effect suppression and chain window.
 - Event merging by time window and angle, configurable lifetime and maximum indicator count.
+- **Pinpoint direction**: per-frame bearing from all active bands (multichannel power-weighted speaker vector sum, or stereo amplitude balance), accumulated with an energy-weighted circular mean across the onset and deferred frames; block half-width comes from the measured frame-to-frame spread.
 - Directional heat map with adjustable strength and optional 90° rotation + L/R invert.
 
 **Anti-Flash**
@@ -164,6 +172,7 @@ Because the cone test relies on knowing whether a sound is in front of or behind
 **Appearance**
 - Style: transparent crosshair compass or classic disc.
 - Radar diameter, number of range rings, background opacity (disc only), ring opacity, sweep on/off + speed, ticks/cardinals, class letters.
+- **Indicators**: Precision needle on/off, Block width 0.5×–3.0×.
 - **Icons**: Sound icons on/off, Icon style (coloured badge + dark glyph / glyph only with drop shadow), Icon size.
 - Directional heat on/off + strength, 90° rotation, invert left/right.
 - Colour pickers (RGBA) for ring, accent, every sound class, all 12 ability subtypes, bullet whiz/impact and the anti-flash warning colour; Reset appearance.
@@ -182,7 +191,7 @@ Because the cone test relies on knowing whether a sound is in front of or behind
 
 ## Settings file
 
-`%APPDATA%\Valoradar\settings.json` stores everything. v1.1.0 adds:
+`%APPDATA%\Valoradar\settings.json` stores everything. v1.2.0 adds `radar.indicatorWidth` (0.5–3.0, default 1.0) and `radar.indicatorNeedle` (default true). v1.1.0 added:
 
 | Section | Keys |
 | --- | --- |
@@ -191,7 +200,7 @@ Because the cone test relies on knowing whether a sound is in front of or behind
 | `radar` | `icons`, `iconStyle` (0 badge / 1 glyph-only), `iconScale` |
 | `colors` | `abilities[12]`, `impact`, `antiFlash` |
 
-Older v1.0 configs load cleanly: missing keys take their defaults, and a legacy `colors.ability` entry is migrated to the `Generic` ability colour.
+Older v1.0 and v1.1 configs load cleanly: missing keys take their defaults (so an existing config gets the pinpoint blocks and needle automatically), and a legacy `colors.ability` entry is migrated to the `Generic` ability colour.
 
 ## Building from source
 
@@ -225,7 +234,7 @@ The result is `build\Valoradar.exe` (or `build\Release\Valoradar.exe` for the MS
 .\build\ValoradarTests.exe
 ```
 
-Expected output ends with `162 checks, 0 failed`.
+Expected output ends with `176 checks, 0 failed`.
 
 ## Files
 
@@ -238,8 +247,8 @@ Expected output ends with `162 checks, 0 failed`.
 
 1. `AudioCapture` opens the chosen render endpoint with `AUDCLNT_STREAMFLAGS_LOOPBACK`, requests the shared mix format and pushes interleaved float samples into a lock-free single-producer/single-consumer ring buffer.
 2. `Analyzer::process` drains the ring on the UI/overlay thread, keeps a sliding 2048-sample window per channel, and advances by 512 samples per hop. Each channel gets a windowed FFT; power is summed into the six bands.
-3. For every band the direction is computed from speaker geometry: the energy-weighted vector sum of the speaker unit vectors for multichannel layouts (from the channel mask), or the left/right inter-channel level difference for stereo. Rotate/invert are applied here.
-4. An adaptive per-band baseline tracks the noise floor. When a band jumps above the baseline by a sensitivity-scaled margin, exceeds the noise gate and shows positive flux, an onset is queued and classified two hops later so its full envelope is available. The classifier (`classifier.cpp`) extracts spectral features — centroid, flatness, low/high/air energy ratios, peak level — and routes the cue to Footstep, Gunshot, Reload, Impact, Unknown, or Ability (matched to the nearest of 11 ability profiles, else Generic).
+3. For every band the direction is computed from speaker geometry: the power-weighted vector sum of the speaker unit vectors for multichannel layouts (from the channel mask), or the left/right inter-channel amplitude balance `(R − L)/(R + L)` for stereo. Rotate/invert are applied here.
+4. An adaptive per-band baseline tracks the noise floor. When a band jumps above the baseline by a sensitivity-scaled margin, exceeds the noise gate and shows positive flux, an onset is queued and classified two hops later so its full envelope is available. Across the onset and deferred frames a per-frame direction is estimated from every enabled band within 25 dB of the loudest (multichannel: per-channel power vectors; stereo: summed L/R amplitudes), then combined into one bearing with an energy-weighted circular mean. The mean resultant length gives the angular spread that sizes the rendered block (clamped narrow: 1.5–5° multichannel, 2.8–9° stereo). The classifier (`classifier.cpp`) extracts spectral features — centroid, flatness, low/high/air energy ratios, peak level — and routes the cue to Footstep, Gunshot, Reload, Impact, Unknown, or Ability (matched to the nearest of 11 ability profiles, else Generic).
 5. Events are spawned or merged in `spawnOrMerge`, subject to `classEnabled` / `abilityEnabled`. Gunshots compute their angle from the muzzle bands and remember it so shorter impacts within the suppression window are labelled `Impact` instead of spawning a fresh gunshot. Ability cues maintain a chain: the first cast cue anchors the event, later matching cues inside the chain window refresh that anchor and mark the effect as merged (or spawn an effect event when suppression is off).
 6. A flash-like cast (or effect, depending on `antiFlashTriggerOnCast`) checks the front cone around 0° and raises `AntiFlashState` with the cue angle, lead time and pulse sequence. `publishAntiFlash` expires it after its lead time.
 7. Events fade over their lifetime and are drawn by the same code in two renderers: Dear ImGui's draw list for the preview, and GDI+ into 32-bpp premultiplied ARGB bitmaps pushed to layered windows with `UpdateLayeredWindow` — the radar overlay and the anti-flash banner/edge-glow window (which is shown only while a warning is active).

@@ -453,6 +453,66 @@ void gdiWedge(Gdiplus::Graphics& g, float cx, float cy, float r0, float r1,
     g.FillPath(&brush, &path);
 }
 
+// Bright radial needle with a white-hot core and a small outward arrowhead on
+// the rim. It marks the exact measured bearing, so even a very narrow block
+// reads as a pinpoint direction instead of a fuzzy arc.
+void imPrecisionNeedle(ImDrawList* dl, ImVec2 c, float inner, float outer, float angleDeg,
+                       const float* col, float alpha) {
+    const Pt tail = pointOn(c.x, c.y, inner - 2.0f, angleDeg);
+    const Pt head = pointOn(c.x, c.y, outer + 1.0f, angleDeg);
+    dl->AddLine(ImVec2(tail.x, tail.y), ImVec2(head.x, head.y), imColor(col, alpha * 0.95f), 2.2f);
+    const float hot[4] = { 1.0f, 1.0f, 1.0f, 0.60f };
+    dl->AddLine(ImVec2(tail.x, tail.y), ImVec2(head.x, head.y), imColor(hot, alpha), 0.9f);
+
+    const float rad = angleDeg * kDegToRad;
+    const float ux = std::sin(rad);
+    const float uy = -std::cos(rad);
+    const float tx = std::cos(rad);
+    const float ty = std::sin(rad);
+    const float baseD = outer + 0.4f;
+    const float tipD = outer + 4.6f;
+    const float hw = 3.1f;
+    const ImVec2 tri[3] = {
+        ImVec2(c.x + ux * tipD, c.y + uy * tipD),
+        ImVec2(c.x + ux * baseD + tx * hw, c.y + uy * baseD + ty * hw),
+        ImVec2(c.x + ux * baseD - tx * hw, c.y + uy * baseD - ty * hw)
+    };
+    dl->AddConvexPolyFilled(tri, 3, imColor(col, alpha * 0.98f));
+}
+
+void gdiPrecisionNeedle(Gdiplus::Graphics& g, float cx, float cy, float inner, float outer,
+                        float angleDeg, const float* col, float alpha) {
+    const Pt tail = pointOn(cx, cy, inner - 2.0f, angleDeg);
+    const Pt head = pointOn(cx, cy, outer + 1.0f, angleDeg);
+    {
+        Gdiplus::Pen pen(gdipColor(col, alpha * 0.95f), 2.2f);
+        pen.SetStartCap(Gdiplus::LineCapRound);
+        pen.SetEndCap(Gdiplus::LineCapRound);
+        g.DrawLine(&pen, tail.x, tail.y, head.x, head.y);
+    }
+    {
+        const float hot[4] = { 1.0f, 1.0f, 1.0f, 0.60f };
+        Gdiplus::Pen pen(gdipColor(hot, alpha), 0.9f);
+        g.DrawLine(&pen, tail.x, tail.y, head.x, head.y);
+    }
+
+    const float rad = angleDeg * kDegToRad;
+    const float ux = std::sin(rad);
+    const float uy = -std::cos(rad);
+    const float tx = std::cos(rad);
+    const float ty = std::sin(rad);
+    const float baseD = outer + 0.4f;
+    const float tipD = outer + 4.6f;
+    const float hw = 3.1f;
+    const Gdiplus::PointF tri[3] = {
+        Gdiplus::PointF(cx + ux * tipD, cy + uy * tipD),
+        Gdiplus::PointF(cx + ux * baseD + tx * hw, cy + uy * baseD + ty * hw),
+        Gdiplus::PointF(cx + ux * baseD - tx * hw, cy + uy * baseD - ty * hw)
+    };
+    Gdiplus::SolidBrush brush(gdipColor(col, alpha * 0.98f));
+    g.FillPolygon(&brush, tri, 3);
+}
+
 void imTextCentered(ImDrawList* dl, float cx, float cy, float size, ImU32 col, const char* text) {
     ImFont* font = ImGui::GetFont();
     ImVec2 sz = font->CalcTextSizeA(size, FLT_MAX, 0.0f, text);
@@ -535,20 +595,25 @@ void drawCommonImGui(ImDrawList* dl, ImVec2 c, float radius, const RadarSnapshot
     const float outer = radius * 0.985f;
     const float badgeR = std::clamp(radius * 0.075f, 7.0f, 18.0f) * s.iconScale;
     const float iconOrbit = radius * (compass ? 0.725f : 0.555f);
+    const float widthScale = clampf(s.indicatorWidth, 0.5f, 3.0f);
 
     for (const SoundEvent& e : snap.events) {
         float alpha = eventAlpha(e, s, now);
         if (alpha < 0.01f) continue;
         const float* col = classColor(s, e.cls, e.ability);
-        float unc = clampf(e.uncertaintyDeg, 5.0f, 45.0f);
+        // Pinpoint blocks: a few degrees wide by default, scaled by the user's
+        // block-width setting. The needle always carries the exact bearing.
+        float unc = clampf(e.uncertaintyDeg * widthScale, 0.6f, 45.0f);
         float a0 = e.angleDeg - unc;
         float a1 = e.angleDeg + unc;
 
-        imWedge(dl, c, inner, outer + 6.0f, a0, a1, imColor(col, alpha * 0.10f));
-        imWedge(dl, c, inner, outer + 3.0f, a0, a1, imColor(col, alpha * 0.20f));
-        imWedge(dl, c, inner, outer, a0, a1, imColor(col, alpha * 0.80f));
+        imWedge(dl, c, inner, outer + 4.0f, a0, a1, imColor(col, alpha * 0.09f));
+        imWedge(dl, c, inner, outer + 2.0f, a0, a1, imColor(col, alpha * 0.18f));
+        imWedge(dl, c, inner, outer, a0, a1, imColor(col, alpha * 0.85f));
 
-        if (!compass) {
+        if (s.indicatorNeedle) {
+            imPrecisionNeedle(dl, c, inner, outer, e.angleDeg, col, alpha);
+        } else if (!compass) {
             Pt tip = pointOn(c.x, c.y, outer, e.angleDeg);
             dl->AddCircleFilled(ImVec2(tip.x, tip.y), 2.5f + e.intensity * 3.5f,
                                 imColor(col, alpha * 0.95f), 16);
@@ -687,20 +752,23 @@ void drawGdiplus(Gdiplus::Graphics& g, float cx, float cy, float radius,
     const float outer = radius * 0.985f;
     const float badgeR = std::clamp(radius * 0.075f, 7.0f, 18.0f) * settings.iconScale;
     const float iconOrbit = radius * (compass ? 0.725f : 0.555f);
+    const float widthScale = clampf(settings.indicatorWidth, 0.5f, 3.0f);
 
     for (const SoundEvent& e : snapshot.events) {
         float alpha = eventAlpha(e, settings, now);
         if (alpha < 0.01f) continue;
         const float* col = classColor(settings, e.cls, e.ability);
-        float unc = clampf(e.uncertaintyDeg, 5.0f, 45.0f);
+        float unc = clampf(e.uncertaintyDeg * widthScale, 0.6f, 45.0f);
         float a0 = e.angleDeg - unc;
         float a1 = e.angleDeg + unc;
 
-        gdiWedge(g, cx, cy, inner, outer + 6.0f, a0, a1, gdipColor(col, alpha * 0.10f));
-        gdiWedge(g, cx, cy, inner, outer + 3.0f, a0, a1, gdipColor(col, alpha * 0.20f));
-        gdiWedge(g, cx, cy, inner, outer, a0, a1, gdipColor(col, alpha * 0.80f));
+        gdiWedge(g, cx, cy, inner, outer + 4.0f, a0, a1, gdipColor(col, alpha * 0.09f));
+        gdiWedge(g, cx, cy, inner, outer + 2.0f, a0, a1, gdipColor(col, alpha * 0.18f));
+        gdiWedge(g, cx, cy, inner, outer, a0, a1, gdipColor(col, alpha * 0.85f));
 
-        if (!compass) {
+        if (settings.indicatorNeedle) {
+            gdiPrecisionNeedle(g, cx, cy, inner, outer, e.angleDeg, col, alpha);
+        } else if (!compass) {
             Pt tip = pointOn(cx, cy, outer, e.angleDeg);
             float dotR = 2.5f + e.intensity * 3.5f;
             Gdiplus::SolidBrush dot(gdipColor(col, alpha * 0.95f));

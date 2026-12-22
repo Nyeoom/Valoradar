@@ -152,6 +152,8 @@ json::Value toJson(const Settings& s) {
     radar.object.emplace_back("icons", json::Value::makeBool(s.icons));
     radar.object.emplace_back("iconStyle", json::Value::makeNumber(s.iconStyle));
     radar.object.emplace_back("iconScale", json::Value::makeNumber(s.iconScale));
+    radar.object.emplace_back("indicatorWidth", json::Value::makeNumber(s.indicatorWidth));
+    radar.object.emplace_back("indicatorNeedle", json::Value::makeBool(s.indicatorNeedle));
     radar.object.emplace_back("heat", json::Value::makeBool(s.heat));
     radar.object.emplace_back("heatStrength", json::Value::makeNumber(s.heatStrength));
     radar.object.emplace_back("invertLR", json::Value::makeBool(s.invertLR));
@@ -251,6 +253,8 @@ void fromJson(const json::Value& root, Settings& s) {
         s.icons = getBool(*r, "icons", s.icons);
         s.iconStyle = std::clamp(static_cast<int>(getNumber(*r, "iconStyle", s.iconStyle)), 0, 1);
         s.iconScale = static_cast<float>(std::clamp(getNumber(*r, "iconScale", s.iconScale), 0.5, 2.0));
+        s.indicatorWidth = static_cast<float>(std::clamp(getNumber(*r, "indicatorWidth", s.indicatorWidth), 0.5, 3.0));
+        s.indicatorNeedle = getBool(*r, "indicatorNeedle", s.indicatorNeedle);
         s.heat = getBool(*r, "heat", s.heat);
         s.heatStrength = static_cast<float>(std::clamp(getNumber(*r, "heatStrength", s.heatStrength), 0.0, 1.5));
         s.invertLR = getBool(*r, "invertLR", s.invertLR);

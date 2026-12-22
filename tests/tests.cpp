@@ -339,6 +339,100 @@ void testGunshotAnchoringAndImpact() {
     }
 }
 
+constexpr uint32_t kMask71 = SPEAKER_FRONT_LEFT | SPEAKER_FRONT_RIGHT | SPEAKER_FRONT_CENTER |
+                             SPEAKER_LOW_FREQUENCY | SPEAKER_BACK_LEFT | SPEAKER_BACK_RIGHT |
+                             SPEAKER_SIDE_LEFT | SPEAKER_SIDE_RIGHT;
+
+void testDirectionPrecision() {
+    std::printf("audio: pinpoint direction accuracy / block width\n");
+    Settings s;
+
+    // 7.1 across two front speakers: power ratio 0.30^2 : 0.58^2 sits at 30 deg.
+    auto frontArc = [](double t, float* out) {
+        for (int c = 0; c < 8; ++c) out[c] = 0.0f;
+        if (t >= 0.45 && t < 0.57) {
+            const float cue = 0.45f * shortCue(t - 0.45, 0.12, flashCue);
+            out[0] = cue * 0.30f; // FL (315 deg)
+            out[1] = cue * 0.58f; // FR (45 deg)
+        }
+    };
+    {
+        Rig rig(8, kMask71, s);
+        SoundEvent ev;
+        bool saw = false;
+        rig.feed(0.85, frontArc, [&](const RadarSnapshot& snap, double) {
+            for (const SoundEvent& e : snap.events) {
+                if (!saw && e.cls == SoundClass::Ability) { saw = true; ev = e; }
+            }
+        });
+        check(saw, "7.1 front-arc cue detected");
+        if (saw) {
+            check(angleDelta(ev.angleDeg, 30.0f) < 2.0f,
+                  "7.1 cue sits on the exact inter-speaker bearing (30 deg), got " + std::to_string(ev.angleDeg));
+            check(ev.uncertaintyDeg >= 1.4f && ev.uncertaintyDeg <= 3.2f,
+                  "7.1 block half-width is pinpoint (1.4..3.2 deg), got " + std::to_string(ev.uncertaintyDeg));
+        }
+    }
+
+    // 7.1 surround between back-right (135) and back-left (225): ~160 deg.
+    auto backArc = [](double t, float* out) {
+        for (int c = 0; c < 8; ++c) out[c] = 0.0f;
+        if (t >= 0.45 && t < 0.57) {
+            const float cue = 0.45f * shortCue(t - 0.45, 0.12, flashCue);
+            out[4] = cue * 0.375f; // BL (225 deg)
+            out[5] = cue * 0.550f; // BR (135 deg)
+        }
+    };
+    {
+        Rig rig(8, kMask71, s);
+        SoundEvent ev;
+        bool saw = false;
+        rig.feed(0.85, backArc, [&](const RadarSnapshot& snap, double) {
+            for (const SoundEvent& e : snap.events) {
+                if (!saw && e.cls == SoundClass::Ability) { saw = true; ev = e; }
+            }
+        });
+        check(saw, "7.1 rear-arc cue detected");
+        if (saw) {
+            check(angleDelta(ev.angleDeg, 160.0f) < 2.0f,
+                  "7.1 rear cue sits at 160 deg, got " + std::to_string(ev.angleDeg));
+            check(ev.uncertaintyDeg <= 3.2f, "7.1 rear block is pinpoint, got " + std::to_string(ev.uncertaintyDeg));
+        }
+    }
+
+    // Stereo pan 0.35 -> +31.5 deg, plus a steady low noise floor.
+    auto stereoPan = [](double t, float* out) {
+        out[0] = out[1] = 0.0f;
+        float noise = 0.008f * std::sin(2.0f * kPi * 170.0f * static_cast<float>(t)) +
+                      0.003f * std::sin(2.0f * kPi * 610.0f * static_cast<float>(t) + 1.3f);
+        if (t >= 0.45 && t < 0.57) {
+            const float cue = 0.45f * shortCue(t - 0.45, 0.12, flashCue);
+            out[0] = cue * 0.65f + noise;
+            out[1] = cue * 1.35f + noise;
+        } else {
+            out[0] = noise;
+            out[1] = noise;
+        }
+    };
+    {
+        Rig rig(2, 0, s);
+        SoundEvent ev;
+        bool saw = false;
+        rig.feed(0.85, stereoPan, [&](const RadarSnapshot& snap, double) {
+            for (const SoundEvent& e : snap.events) {
+                if (!saw && e.cls == SoundClass::Ability) { saw = true; ev = e; }
+            }
+        });
+        check(saw, "stereo pan cue detected");
+        if (saw) {
+            check(angleDelta(ev.angleDeg, 31.5f) < 2.5f,
+                  "stereo cue lands on the exact pan bearing (31.5 deg), got " + std::to_string(ev.angleDeg));
+            check(ev.uncertaintyDeg >= 2.7f && ev.uncertaintyDeg <= 5.5f,
+                  "stereo block half-width is narrow (2.7..5.5 deg), got " + std::to_string(ev.uncertaintyDeg));
+        }
+    }
+}
+
 void testAbilityThrowerAnchor() {
     std::printf("audio: ability thrower anchor / effect suppression\n");
     // Thrower cue from the left, effect cue from the right 430 ms later.
@@ -704,6 +798,8 @@ void testConfig() {
         check(d.icons, "icons on by default");
         check(d.iconStyle == 0, "badge icon style default");
         check(nearf(d.iconScale, 1.0f), "icon scale default");
+        check(nearf(d.indicatorWidth, 1.0f), "indicator width defaults to pinpoint 1.0x");
+        check(d.indicatorNeedle, "precision needle on by default");
         check(d.antiFlashEnabled, "anti-flash on by default");
         check(d.antiFlashRequireFront, "anti-flash front requirement on by default");
         check(d.antiFlashTriggerOnCast, "anti-flash triggers on cast by default");
@@ -745,6 +841,8 @@ void testConfig() {
     s.icons = false;
     s.iconStyle = 1;
     s.iconScale = 1.6f;
+    s.indicatorWidth = 2.25f;
+    s.indicatorNeedle = false;
     s.style = 0;
     s.radarSize = 420;
     s.lifetime = 2.2f;
@@ -789,6 +887,8 @@ void testConfig() {
     check(!loaded.icons, "icons round-trip");
     check(loaded.iconStyle == 1, "iconStyle round-trip");
     check(nearf(loaded.iconScale, 1.6f), "iconScale round-trip");
+    check(nearf(loaded.indicatorWidth, 2.25f), "indicatorWidth round-trip");
+    check(!loaded.indicatorNeedle, "indicatorNeedle round-trip");
     check(loaded.style == 0 && loaded.radarSize == 420, "existing radar fields round-trip");
     check(nearf(loaded.lifetime, 2.2f), "existing lifetime field round-trip");
     bool colorsOk = true;
@@ -806,6 +906,7 @@ void testConfig() {
     check(config::loadPreset(presetLoaded, "Test Preset"), "preset loaded");
     check(!presetLoaded.icons && presetLoaded.iconStyle == 1 &&
               nearf(presetLoaded.iconScale, 1.6f) &&
+              nearf(presetLoaded.indicatorWidth, 2.25f) && !presetLoaded.indicatorNeedle &&
               presetLoaded.antiFlashLeadMs == 612 && !presetLoaded.abilityThrowerAnchor &&
               presetLoaded.abilityEnabled[static_cast<int>(AbilityType::Smoke)],
           "preset carries new settings");
@@ -828,6 +929,8 @@ void testConfig() {
     check(!legacy.abilityEnabled[static_cast<int>(AbilityType::Smoke)], "legacy file keeps Smoke hidden");
     check(legacy.icons && legacy.antiFlashEnabled && legacy.abilityThrowerAnchor,
           "legacy file keeps new-feature defaults");
+    check(nearf(legacy.indicatorWidth, 1.0f) && legacy.indicatorNeedle,
+          "legacy file keeps pinpoint indicator defaults");
     check(nearf(legacy.colAbilityType[static_cast<int>(AbilityType::Generic)][0], 0.11f) &&
               nearf(legacy.colAbilityType[static_cast<int>(AbilityType::Generic)][1], 0.22f) &&
               nearf(legacy.colAbilityType[static_cast<int>(AbilityType::Generic)][2], 0.33f) &&
@@ -848,6 +951,7 @@ int main() {
     std::printf("Valoradar tests\n");
     testClassifierProfiles();
     testGunshotAnchoringAndImpact();
+    testDirectionPrecision();
     testAbilityThrowerAnchor();
     testAntiFlash();
     testDemoMode();

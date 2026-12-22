@@ -32,11 +32,14 @@ float angleDelta(float a, float b) {
 }
 
 // Circular mean of the band directions up to maxBand, weighted by each
-// band's linear energy. Bands without a valid direction (mono, LFE, or no
-// geometry) are skipped so silent bands cannot pull the result toward front.
+// band's total linear energy (per-bin power times the number of bins so wide
+// bands count in proportion to the energy they actually carry). Bands without
+// a valid direction (mono, LFE, or no geometry) are skipped so silent bands
+// cannot pull the result toward front.
 bool averageBandAngle(const std::array<float, kBandCount>& angles,
                       const std::array<bool, kBandCount>& valid,
-                      const std::array<float, kBandCount>& levelsDb, int maxBand,
+                      const std::array<float, kBandCount>& levelsDb,
+                      const std::array<float, kBandCount>& bins, int maxBand,
                       float& outDeg) {
     float sx = 0.0f;
     float sy = 0.0f;
@@ -44,7 +47,7 @@ bool averageBandAngle(const std::array<float, kBandCount>& angles,
     for (int b = 0; b <= maxBand && b < kBandCount; ++b) {
         if (!valid[static_cast<size_t>(b)]) continue;
         const float db = clampf(levelsDb[static_cast<size_t>(b)], -100.0f, 60.0f);
-        const float w = std::pow(10.0f, db / 10.0f);
+        const float w = std::pow(10.0f, db / 10.0f) * std::max(1.0f, bins[static_cast<size_t>(b)]);
         if (!(w > 1e-11f)) continue;
         float rad = angles[static_cast<size_t>(b)] * static_cast<float>(kPi) / 180.0f;
         sx += std::sin(rad) * w;
@@ -240,6 +243,124 @@ void Analyzer::prune(double now, const Settings& settings) {
     }
 }
 
+bool Analyzer::estimateDirection(const Settings& settings, float& outAngleDeg, float& outWeight) const {
+    // Use every enabled band that still carries the cue: within 25 dB of the
+    // loudest enabled band and above the noise gate. Restricting to the single
+    // strongest band (the old behaviour) threw away most of the spatial
+    // evidence and jittered with whichever band happened to peak first.
+    float peakDb = -200.0f;
+    for (int b = 0; b < kBandCount; ++b) {
+        if (!settings.bandEnabled[b] || !bandValid_[static_cast<size_t>(b)]) continue;
+        peakDb = std::max(peakDb, bandDb_[static_cast<size_t>(b)]);
+    }
+    if (peakDb < -150.0f) return false;
+    const float floorDb = std::max(peakDb - 25.0f, settings.noiseGateDb);
+
+    auto bandEnergy = [&](int b) {
+        float p = 0.0f;
+        for (int c = 0; c < channels_; ++c) p += bandChannelPower_[static_cast<size_t>(c)][static_cast<size_t>(b)];
+        return p;
+    };
+
+    if (channels_ == 1) {
+        float weight = 0.0f;
+        for (int b = 0; b < kBandCount; ++b) {
+            if (!settings.bandEnabled[b] || !bandValid_[static_cast<size_t>(b)]) continue;
+            if (bandDb_[static_cast<size_t>(b)] < floorDb) continue;
+            weight += bandEnergy(b);
+        }
+        if (!(weight > 1e-12f)) return false;
+        float angle = 0.0f;
+        if (settings.invertLR) angle = -angle;
+        angle += static_cast<float>(settings.rotateDeg);
+        outAngleDeg = normDeg(angle);
+        outWeight = weight;
+        return true;
+    }
+
+    if (multi_) {
+        // Speaker-geometry vector: sum every active band's per-channel power
+        // along that channel's unit vector. Equivalent to a bin-level vector
+        // sum over the chosen bands, without any per-band angle quantisation.
+        float sx = 0.0f;
+        float sy = 0.0f;
+        float weight = 0.0f;
+        for (int b = 0; b < kBandCount; ++b) {
+            if (!settings.bandEnabled[b] || !bandValid_[static_cast<size_t>(b)]) continue;
+            if (bandDb_[static_cast<size_t>(b)] < floorDb) continue;
+            for (int c = 0; c < channels_; ++c) {
+                if (!channelValid_[static_cast<size_t>(c)]) continue;
+                const float w = bandChannelPower_[static_cast<size_t>(c)][static_cast<size_t>(b)];
+                if (!(w > 0.0f)) continue;
+                const float rad = channelAngle_[static_cast<size_t>(c)] * static_cast<float>(kPi) / 180.0f;
+                sx += std::sin(rad) * w;
+                sy += std::cos(rad) * w;
+                weight += w;
+            }
+        }
+        if (!(weight > 1e-12f)) return false;
+        if (settings.invertLR) sx = -sx;
+        if (settings.rotateDeg != 0) {
+            const float r = static_cast<float>(settings.rotateDeg) * static_cast<float>(kPi) / 180.0f;
+            const float cs = std::cos(r);
+            const float sn = std::sin(r);
+            const float nx = sx * cs + sy * sn;
+            const float ny = sy * cs - sx * sn;
+            sx = nx;
+            sy = ny;
+        }
+        if (std::fabs(sx) < weight * 1e-5f && std::fabs(sy) < weight * 1e-5f) return false;
+        outAngleDeg = normDeg(std::atan2(sx, sy) * 180.0f / static_cast<float>(kPi));
+        outWeight = weight;
+        return true;
+    }
+
+    // Stereo: fold left/right linear amplitudes summed over the active bands
+    // and take the inter-channel balance (R-L)/(R+L). Using amplitudes rather
+    // than squared power tracks the speaker bearing far more faithfully:
+    // equal channels map to 0 and a one-sided cue to +/-90 without the
+    // squared-ratio bias that pushed angled cues toward the extremes.
+    float pL = 0.0f;
+    float pR = 0.0f;
+    float weight = 0.0f;
+    for (int b = 0; b < kBandCount; ++b) {
+        if (!settings.bandEnabled[b] || !bandValid_[static_cast<size_t>(b)]) continue;
+        if (bandDb_[static_cast<size_t>(b)] < floorDb) continue;
+        if (channels_ == 2) {
+            pL += bandChannelPower_[0][static_cast<size_t>(b)];
+            pR += bandChannelPower_[1][static_cast<size_t>(b)];
+        } else {
+            for (int c = 0; c < channels_; ++c) {
+                const float p = bandChannelPower_[static_cast<size_t>(c)][static_cast<size_t>(b)];
+                if (!(p > 0.0f)) continue;
+                if (!channelValid_[static_cast<size_t>(c)]) {
+                    pL += p * 0.5f;
+                    pR += p * 0.5f;
+                    continue;
+                }
+                const float sx = std::sin(channelAngle_[static_cast<size_t>(c)] * static_cast<float>(kPi) / 180.0f);
+                if (sx < -0.1f) pL += p;
+                else if (sx > 0.1f) pR += p;
+                else {
+                    pL += p * 0.5f;
+                    pR += p * 0.5f;
+                }
+            }
+        }
+        weight += bandEnergy(b);
+    }
+    if (!(weight > 1e-12f)) return false;
+    const float ampL = std::sqrt(std::max(0.0f, pL));
+    const float ampR = std::sqrt(std::max(0.0f, pR));
+    if (!(ampL + ampR > 1e-9f)) return false;
+    float angle = (ampR - ampL) / (ampL + ampR) * 90.0f;
+    if (settings.invertLR) angle = -angle;
+    angle += static_cast<float>(settings.rotateDeg);
+    outAngleDeg = normDeg(angle);
+    outWeight = weight;
+    return true;
+}
+
 namespace demo {
 
 struct Step {
@@ -383,7 +504,7 @@ void Analyzer::refreshAnchor(AbilityChain& chain, const SoundEvent& cue, const S
         fresh.abilityEffect = true;
         fresh.chainId = chain.id;
         fresh.born = now;
-        fresh.uncertaintyDeg = std::max(cue.uncertaintyDeg, 14.0f);
+        fresh.uncertaintyDeg = std::max(cue.uncertaintyDeg, 3.0f);
         snap_.events.push_back(fresh);
         snap_.totalEvents++;
     }
@@ -404,7 +525,7 @@ void Analyzer::updateDemoPending(const Settings& settings, double now) {
     cue.ability = pending.type;
     cue.intensity = 0.82f;
     cue.loudnessDb = -27.0f;
-    cue.uncertaintyDeg = 10.0f;
+    cue.uncertaintyDeg = 2.5f;
     cue.stereo = false;
     refreshAnchor(*it, cue, settings, now);
     if (isFlashLike(pending.type, settings)) {
@@ -464,7 +585,7 @@ void Analyzer::synthesize(const Settings& settings, double now) {
     SoundEvent e;
     e.angleDeg = normDeg(step->angle + static_cast<float>(demoSeed_ % 17u) - 8.0f);
     if (step->cls == SoundClass::Ability && step->hasEffect) e.angleDeg = step->angle;
-    e.uncertaintyDeg = 12.0f;
+    e.uncertaintyDeg = 2.5f;
     e.intensity = 0.55f + static_cast<float>((demoSeed_ >> 8) % 45) / 100.0f;
     e.loudnessDb = -34.0f + static_cast<float>((demoSeed_ >> 12) % 18);
     e.cls = step->cls;
@@ -535,6 +656,7 @@ void Analyzer::analyzeFrame(const float* interleaved, const Settings& settings, 
     }
 
     // Band energies.
+    for (auto& row : bandChannelPower_) row.fill(0.0f);
     for (int b = 0; b < kBandCount; ++b) {
         const int k0 = std::clamp(static_cast<int>(kBandEdges[b] * kFftSize / sampleRate_), 0, kHalf - 1);
         const int k1 = std::clamp(static_cast<int>(kBandEdges[b + 1] * kFftSize / sampleRate_), k0 + 1, kHalf);
@@ -547,6 +669,7 @@ void Analyzer::analyzeFrame(const float* interleaved, const Settings& settings, 
             for (int k = k0; k < k1; ++k) sum += spec[static_cast<size_t>(k)];
             float p = sum / static_cast<float>(k1 - k0) * gainLin;
             bandPower[static_cast<size_t>(c)][static_cast<size_t>(b)] = p;
+            bandChannelPower_[static_cast<size_t>(c)][static_cast<size_t>(b)] = p;
             total += p;
         }
         combinedPower[static_cast<size_t>(b)] = total;
@@ -612,7 +735,12 @@ void Analyzer::analyzeFrame(const float* interleaved, const Settings& settings, 
                     else { pl += p * 0.5f; pr += p * 0.5f; }
                 }
             }
-            float pan = (pr - pl) / (pr + pl + 1e-12f);
+            // Inter-channel balance on linear amplitudes: equal channels give
+            // 0, one-sided cues give +/-90, and intermediate pans track the
+            // inter-speaker bearing instead of overshooting on a power ratio.
+            const float ampL = std::sqrt(std::max(0.0f, pl));
+            const float ampR = std::sqrt(std::max(0.0f, pr));
+            const float pan = (ampR - ampL) / (ampR + ampL + 1e-12f);
             angle = pan * 90.0f;
             valid = true;
         }
@@ -625,6 +753,11 @@ void Analyzer::analyzeFrame(const float* interleaved, const Settings& settings, 
         bandValid_[static_cast<size_t>(b)] = valid;
     }
     snap_.peakDb = peak;
+
+    // High-precision direction for this frame from all bands that carry the cue.
+    float frameDirAngle = 0.0f;
+    float frameDirWeight = 0.0f;
+    const bool hasFrameDir = estimateDirection(settings, frameDirAngle, frameDirWeight);
 
     // Onsets: one event per frame, from the strongest band over its floor.
     int bestBand = -1;
@@ -648,9 +781,19 @@ void Analyzer::analyzeFrame(const float* interleaved, const Settings& settings, 
         prevBandDb_[static_cast<size_t>(b)] = db;
     }
 
+    auto accumulatePendingDirection = [&]() {
+        if (!pendingOnset_.active || !hasFrameDir || !(frameDirWeight > 1e-12f)) return;
+        const float rad = frameDirAngle * static_cast<float>(kPi) / 180.0f;
+        pendingOnset_.dirX += std::sin(rad) * frameDirWeight;
+        pendingOnset_.dirY += std::cos(rad) * frameDirWeight;
+        pendingOnset_.dirWeight += frameDirWeight;
+    };
+
     // Advance a deferred onset before looking for a new one. Classification
-    // uses this later frame, where the transient fills more of the window.
+    // uses this later frame, where the transient fills more of the window, and
+    // the direction is accumulated across all frames the cue spans.
     if (pendingOnset_.active) {
+        accumulatePendingDirection();
         pendingOnset_.hopsLeft--;
         if (pendingOnset_.hopsLeft <= 0) {
             finalizePendingOnset(settings, now);
@@ -664,8 +807,10 @@ void Analyzer::analyzeFrame(const float* interleaved, const Settings& settings, 
         e.born = now;
         e.loudnessDb = bandDb_[static_cast<size_t>(bestBand)];
         e.stereo = !multi_;
-        e.uncertaintyDeg = multi_ ? 10.0f : 26.0f;
-        if (bandValid_[static_cast<size_t>(bestBand)]) {
+        e.uncertaintyDeg = multi_ ? 1.8f : 3.2f;
+        if (hasFrameDir) {
+            e.angleDeg = frameDirAngle;
+        } else if (bandValid_[static_cast<size_t>(bestBand)]) {
             e.angleDeg = bandAngle_[static_cast<size_t>(bestBand)];
         } else {
             e.angleDeg = 0.0f;
@@ -680,6 +825,10 @@ void Analyzer::analyzeFrame(const float* interleaved, const Settings& settings, 
                 pendingOnset_.active = true;
                 pendingOnset_.hopsLeft = 2;
                 pendingOnset_.event = e;
+                pendingOnset_.dirX = 0.0f;
+                pendingOnset_.dirY = 0.0f;
+                pendingOnset_.dirWeight = 0.0f;
+                accumulatePendingDirection();
             }
         } else {
             handleEvent(e, settings, now);
@@ -771,6 +920,26 @@ Features Analyzer::frameFeatures() const {
 void Analyzer::finalizePendingOnset(const Settings& settings, double now) {
     SoundEvent e = pendingOnset_.event;
     const Features f = frameFeatures();
+
+    // Combine the direction votes of the onset frame and the deferred frames.
+    // The circular mean cancels frame-to-frame jitter, and the mean resultant
+    // length gives an honest angular spread used for the rendered block width.
+    if (pendingOnset_.dirWeight > 1e-12f) {
+        const float rx = pendingOnset_.dirX;
+        const float ry = pendingOnset_.dirY;
+        const float r = std::sqrt(rx * rx + ry * ry);
+        if (r > 1e-12f) {
+            e.angleDeg = normDeg(std::atan2(rx, ry) * 180.0f / static_cast<float>(kPi));
+            const float coherence = clampf(r / pendingOnset_.dirWeight, 0.05f, 1.0f);
+            const float spreadDeg = std::sqrt(-2.0f * std::log(coherence)) * 180.0f / static_cast<float>(kPi);
+            // Pinpoint blocks: a few degrees wide. 7.1 cues settle to ~2-3 deg
+            // half-width; stereo keeps a little extra room for panning noise.
+            e.uncertaintyDeg = multi_
+                ? clampf(1.5f + spreadDeg * 0.35f, 1.5f, 5.0f)
+                : clampf(2.8f + spreadDeg * 0.55f, 2.8f, 9.0f);
+        }
+    }
+
     const bool afterGunshot = lastGunshotValid_ &&
         (now - lastGunshotTime_) * 1000.0 <= static_cast<double>(settings.impactSuppressMs) &&
         now >= lastGunshotTime_;
@@ -787,7 +956,7 @@ void Analyzer::handleEvent(SoundEvent e, const Settings& settings, double now) {
         // out of the direction so the indicator points at the shooter.
         if (settings.gunshotShooterOnly) {
             float muzzleAngle = 0.0f;
-            if (averageBandAngle(bandAngle_, bandValid_, bandDb_,
+            if (averageBandAngle(bandAngle_, bandValid_, bandDb_, bandBins_,
                                  std::clamp(settings.gunshotDirBandMax, 0, kBandCount - 1),
                                  muzzleAngle)) {
                 e.angleDeg = muzzleAngle;

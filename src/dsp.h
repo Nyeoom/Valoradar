@@ -64,7 +64,20 @@ private:
         bool active = false;
         int hopsLeft = 0;
         SoundEvent event;
+        // Energy-weighted circular accumulation of the cue's direction across
+        // the onset frame and the two deferred frames. DirX/DirY are sin/cos
+        // sums, dirWeight the total energy that voted.
+        float dirX = 0.0f;
+        float dirY = 0.0f;
+        float dirWeight = 0.0f;
     };
+
+    // Energy-weighted direction of the currently active bands for this frame
+    // (enabled bands above the gate within 25 dB of the loudest band).
+    // Multichannel: per-channel power vectors summed over the spectrum; stereo:
+    // (R-L)/(R+L) on left/right amplitudes summed over those bands.
+    // Rotation/inversion are applied.
+    bool estimateDirection(const Settings& settings, float& outAngleDeg, float& outWeight) const;
 
     void analyzeFrame(const float* interleaved, const Settings& settings, double now);
     void synthesize(const Settings& settings, double now);
@@ -96,6 +109,7 @@ private:
     size_t pendingFrames_ = 0;
 
     std::array<std::array<float, 1024>, kMaxChannels> power_{};
+    std::array<std::array<float, kBandCount>, kMaxChannels> bandChannelPower_{};
     std::array<float, kBandCount> bandDb_{};
     std::array<float, kBandCount> bandBins_{};
     std::array<float, kBandCount> prevBandDb_{};
