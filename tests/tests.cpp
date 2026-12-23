@@ -153,6 +153,37 @@ void testClassifierProfiles() {
         check(c.cls == SoundClass::Ability, "flash-like spectrum -> Ability");
         check(c.ability == AbilityType::Flash, "flash-like spectrum -> Flash subclass");
     }
+    {
+        // Impulse-assisted gunshot paths: the same spectrum must stay a soft
+        // class when it rises slowly, and Reload / airy pops must never be
+        // captured by the widened paths even when they are impulsive.
+        Features heavy = featuresOf(1.2f, 0.45f, 0.80f, 0.10f);
+        heavy.onsetFluxDb = 18.0f;
+        check(classifySound(heavy, gate, false).cls == SoundClass::Gunshot,
+              "impulsive low-dominant boom -> Gunshot");
+        heavy.onsetFluxDb = 3.0f;
+        check(classifySound(heavy, gate, false).cls == SoundClass::Footstep,
+              "slow low-dominant thump stays Footstep");
+
+        Features crack = featuresOf(3.9f, 0.62f, 0.14f, 0.50f);
+        crack.onsetFluxDb = 18.0f;
+        check(classifySound(crack, gate, false).cls == SoundClass::Gunshot,
+              "impulsive distant crack -> Gunshot");
+        crack.onsetFluxDb = 3.0f;
+        check(classifySound(crack, gate, false).cls != SoundClass::Gunshot,
+              "slow distant crack is not a Gunshot");
+
+        Features click = featuresOf(3.6f, 0.45f, 0.08f, 0.20f);
+        click.onsetFluxDb = 25.0f;
+        check(classifySound(click, gate, false).cls == SoundClass::Reload,
+              "impulsive metallic click stays Reload");
+
+        Features pop = featuresOf(3.88f, 0.52f, 0.18f, 0.62f);
+        pop.onsetFluxDb = 25.0f;
+        const Classification pc = classifySound(pop, gate, false);
+        check(pc.cls == SoundClass::Ability && pc.ability == AbilityType::Flash,
+              "impulsive airy pop stays Ability/Flash");
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -336,6 +367,148 @@ void testGunshotAnchoringAndImpact() {
             check(angleDelta(impact.angleDeg, 88.0f) < 18.0f,
                   "impact cue keeps its own direction (right), got " + std::to_string(impact.angleDeg));
         }
+    }
+}
+
+void testDuplicateFreeTracking() {
+    std::printf("audio: duplicate-free indicator refresh\n");
+    Settings s;
+
+    auto footstepSignal = [](double t, float* out) {
+        out[0] = out[1] = 0.0f;
+        for (int i = 0; i < 4; ++i) {
+            const double start = 0.45 + 0.26 * i;
+            if (t >= start && t < start + 0.09) {
+                const float lt = static_cast<float>(t - start);
+                const float env = cueEnv(lt, 0.09, 0.004, 0.045);
+                const float thump = 0.22f * std::sin(2.0f * kPi * 95.0f * lt) +
+                                    0.16f * std::sin(2.0f * kPi * 190.0f * lt);
+                out[0] = thump * env;
+                out[1] = thump * env * 0.10f;
+            }
+        }
+    };
+    {
+        // Footstep cadence: four steps 260 ms apart from the same bearing
+        // (beyond the 70 ms merge window) must refresh one indicator.
+        Rig rig(2, 0, s);
+        std::vector<uint64_t> ids;
+        double lastBorn = 0.0;
+        rig.feed(1.7, footstepSignal, [&](const RadarSnapshot& snap, double) {
+            for (const SoundEvent& e : snap.events) {
+                if (e.cls != SoundClass::Footstep) continue;
+                if (std::find(ids.begin(), ids.end(), e.id) == ids.end()) ids.push_back(e.id);
+                lastBorn = std::max(lastBorn, e.born);
+            }
+        });
+        check(!ids.empty(), "footstep cadence detected");
+        check(ids.size() == 1, "footstep cadence keeps one indicator, got " +
+                                   std::to_string(ids.size()));
+        check(lastBorn >= 1.20, "footstep cadence refreshed the indicator on the last step");
+    }
+    {
+        // Alternating left/right steps are two sources, not one.
+        auto alternating = [&](double t, float* out) {
+            out[0] = out[1] = 0.0f;
+            for (int i = 0; i < 4; ++i) {
+                const double start = 0.45 + 0.26 * i;
+                if (t >= start && t < start + 0.09) {
+                    const float lt = static_cast<float>(t - start);
+                    const float env = cueEnv(lt, 0.09, 0.004, 0.045);
+                    const float thump = 0.22f * std::sin(2.0f * kPi * 95.0f * lt) +
+                                        0.16f * std::sin(2.0f * kPi * 190.0f * lt);
+                    const bool left = (i % 2) == 0;
+                    out[0] = thump * env * (left ? 1.0f : 0.10f);
+                    out[1] = thump * env * (left ? 0.10f : 1.0f);
+                }
+            }
+        };
+        Rig rig(2, 0, s);
+        std::vector<uint64_t> ids;
+        rig.feed(1.7, alternating, [&](const RadarSnapshot& snap, double) {
+            for (const SoundEvent& e : snap.events) {
+                if (e.cls != SoundClass::Footstep) continue;
+                if (std::find(ids.begin(), ids.end(), e.id) == ids.end()) ids.push_back(e.id);
+            }
+        });
+        check(ids.size() == 2, "left/right footstep sources stay separate, got " +
+                                   std::to_string(ids.size()));
+    }
+    {
+        // Gunfire burst: five shots 200 ms apart (well beyond the 70 ms merge
+        // window) are one ongoing source and must refresh one indicator.
+        auto burstSignal = [](double t, float* out) {
+            out[0] = out[1] = 0.0f;
+            for (int i = 0; i < 5; ++i) {
+                const double start = 0.45 + 0.20 * i;
+                if (t >= start && t < start + 0.18) {
+                    const float lt = static_cast<float>(t - start);
+                    const float env = cueEnv(lt, 0.18, 0.004, 0.07);
+                    const float low = gunshotLow(lt) * env;
+                    const float hi = gunshotHigh(lt) * env;
+                    out[0] = low + hi * 0.07f;
+                    out[1] = low * 0.10f + hi;
+                }
+            }
+        };
+        Rig rig(2, 0, s);
+        std::vector<uint64_t> ids;
+        double lastBorn = 0.0;
+        rig.feed(1.8, burstSignal, [&](const RadarSnapshot& snap, double) {
+            for (const SoundEvent& e : snap.events) {
+                if (e.cls != SoundClass::Gunshot) continue;
+                if (std::find(ids.begin(), ids.end(), e.id) == ids.end()) ids.push_back(e.id);
+                lastBorn = std::max(lastBorn, e.born);
+            }
+        });
+        check(!ids.empty(), "gunfire burst detected");
+        check(ids.size() == 1, "gunfire burst keeps one indicator, got " +
+                                   std::to_string(ids.size()));
+        check(lastBorn >= 1.20, "gunfire burst refreshed the indicator on the last shot");
+    }
+    {
+        // A quick turn between steps: the same footstep source heard ~80 deg
+        // further around must slide the one icon to the new bearing.
+        auto turnedSteps = [](double t, float* out) {
+            out[0] = out[1] = 0.0f;
+            for (int i = 0; i < 2; ++i) {
+                const double start = 0.45 + 0.26 * i;
+                if (t >= start && t < start + 0.09) {
+                    const float lt = static_cast<float>(t - start);
+                    const float env = cueEnv(lt, 0.09, 0.004, 0.045);
+                    const float thump = 0.22f * std::sin(2.0f * kPi * 95.0f * lt) +
+                                        0.16f * std::sin(2.0f * kPi * 190.0f * lt);
+                    const float pan = (i == 0) ? 0.10f : 1.15f; // far left -> slightly right
+                    out[0] = thump * env;
+                    out[1] = thump * env * pan;
+                }
+            }
+        };
+        Rig rig(2, 0, s);
+        std::vector<uint64_t> ids;
+        float firstAngle = 0.0f;
+        float lastAngle = 0.0f;
+        float lastGlide = 0.0f;
+        bool haveFirst = false;
+        rig.feed(1.2, turnedSteps, [&](const RadarSnapshot& snap, double) {
+            for (const SoundEvent& e : snap.events) {
+                if (e.cls != SoundClass::Footstep) continue;
+                if (std::find(ids.begin(), ids.end(), e.id) == ids.end()) ids.push_back(e.id);
+                if (!haveFirst) {
+                    haveFirst = true;
+                    firstAngle = e.angleDeg;
+                }
+                lastAngle = e.angleDeg;
+                lastGlide = e.glideAngleDeg;
+            }
+        });
+        check(ids.size() == 1, "turned footstep keeps one indicator, got " +
+                                   std::to_string(ids.size()));
+        check(angleDelta(lastGlide, firstAngle) > 50.0f,
+              "turned footstep slides to the new bearing, moved " +
+                  std::to_string(angleDelta(lastGlide, firstAngle)) + " deg");
+        check(angleDelta(lastGlide, lastAngle) < 2.0f,
+              "turned footstep glide settles on the measured bearing");
     }
 }
 
@@ -1180,6 +1353,7 @@ int main() {
     std::printf("Valoradar tests\n");
     testClassifierProfiles();
     testGunshotAnchoringAndImpact();
+    testDuplicateFreeTracking();
     testDirectionPrecision();
     testIndicatorGlide();
     testAbilityThrowerAnchor();

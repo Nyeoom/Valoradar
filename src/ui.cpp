@@ -204,7 +204,7 @@ void drawHeader(App& app) {
     ImGui::SameLine();
     ImGui::TextDisabled("VALORANT AUDIO VECTOR");
     ImGui::SameLine(ImGui::GetWindowWidth() - 74.0f * app.uiScale);
-    ImGui::TextDisabled("v1.3");
+    ImGui::TextDisabled("v1.4");
 
     bool running = app.capture.running();
     ImGui::TextColored(running ? kGreen : kTextDim, running ? "● LIVE" : "● IDLE");
@@ -971,7 +971,7 @@ void drawAboutTab(App&) {
     ImGui::PushFont(g_title);
     ImGui::TextColored(kAccent, "VALORADAR");
     ImGui::PopFont();
-    ImGui::TextDisabled("Real-time directional audio overlay for Windows. Version 1.3.0.");
+    ImGui::TextDisabled("Real-time directional audio overlay for Windows. Version 1.4.0.");
 
     section("HOW IT WORKS");
     ImGui::BulletText("WASAPI loopback captures the selected render device as float PCM.");

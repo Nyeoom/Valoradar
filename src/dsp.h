@@ -70,6 +70,10 @@ private:
         float dirX = 0.0f;
         float dirY = 0.0f;
         float dirWeight = 0.0f;
+        // Maximum positive flux (frame-to-frame level jump) seen during the
+        // pending window, per band. A true impulsive onset has huge flux in
+        // multiple bands; sustained cues have modest flux.
+        std::array<float, kBandCount> peakFlux{};
     };
 
     // Energy-weighted direction of the currently active bands for this frame
@@ -134,6 +138,7 @@ private:
     std::array<bool, kBandCount> bandValid_{};
     std::array<float, kMaxChannels> channelAngle_{};
     std::array<bool, kMaxChannels> channelValid_{};
+    std::array<float, kBandCount> onsetFlux_{};  // flux captured at onset detection time
 
     PendingOnset pendingOnset_;
 

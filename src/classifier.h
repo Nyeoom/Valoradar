@@ -11,6 +11,12 @@ struct Features {
     float airRatio = 0.0f;     // bands 4..5 share of energy
     float highRatio = 0.0f;    // bands 3..5 share of energy
     float peakDb = -100.0f;    // loudest band level
+    // Peak positive onset flux (largest single-hop dB jump in a band that
+    // carried the cue) across the onset window. A sharp transient such as a
+    // muzzle report produces a large jump; sustained tones, footsteps and
+    // music rise slowly. 0 means "not measured", so callers that build
+    // Features by hand only take the core spectral paths.
+    float onsetFluxDb = 0.0f;
 };
 
 struct Classification {

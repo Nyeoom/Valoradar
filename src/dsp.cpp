@@ -197,6 +197,7 @@ void Analyzer::reset() {
     lastOnset_.fill(-10.0);
     bandAngle_.fill(0.0f);
     bandValid_.fill(false);
+    onsetFlux_.fill(0.0f);
     channelAngle_.fill(0.0f);
     channelValid_.fill(false);
     for (auto& p : power_) p.fill(0.0f);
@@ -585,15 +586,64 @@ void Analyzer::pruneChains(double now, const Settings& settings) {
                   chains_.end());
 }
 
+// How long a class of cue keeps refreshing the same indicator once it has
+// stopped being detected. One indicator per ongoing source: a footstep cadence
+// (250-600 ms), a gunfire burst (80-150 ms) and a sustained ability loop
+// (50-100 ms between re-detections) all re-arm the same icon instead of
+// stacking duplicates. The window ends before two genuinely separate sounds
+// (someone walks away, another enemy starts firing elsewhere) share an icon.
+double refreshWindowFor(SoundClass cls) {
+    switch (cls) {
+        case SoundClass::Footstep: return 0.65;  // walking cadence
+        case SoundClass::Gunshot:  return 0.50;  // burst / spray
+        case SoundClass::Reload:   return 1.10;  // magazine handling sequence
+        case SoundClass::Ability:  return 0.90;  // sustained effect loops
+        default:                   return 0.45;
+    }
+}
+
+// Largest bearing jump that still counts as the same ongoing source. Footsteps
+// get the widest window: a walking enemy, or a quick turn between steps, can
+// move the next step far around the compass and it should slide the one icon
+// there instead of printing a duplicate. Gunfire and reloads stay tight around
+// a standing source; abilities also carry subtype and anchor-role checks.
+float refreshMaxAngleFor(SoundClass cls) {
+    switch (cls) {
+        case SoundClass::Footstep: return 100.0f;
+        case SoundClass::Gunshot:  return 60.0f;
+        case SoundClass::Reload:   return 60.0f;
+        default:                   return 45.0f;
+    }
+}
+
+// Tier-2 refresh rules: can `raw` be another detection of the same ongoing
+// source as `existing`? Same class always; abilities additionally need the
+// same subtype (Generic matches any, so a mis-typed loop still consolidates)
+// and the same anchor role, so a free effect cue can never drag a thrower
+// anchor and a fresh cast can never hijack a free effect indicator.
+bool canRefreshInto(const SoundEvent& existing, const SoundEvent& raw) {
+    if (existing.cls != raw.cls) return false;
+    if (raw.cls != SoundClass::Ability) return true;
+    if (existing.ability != raw.ability &&
+        existing.ability != AbilityType::Generic && raw.ability != AbilityType::Generic) return false;
+    return existing.castAnchor == raw.castAnchor;
+}
+
 bool Analyzer::spawnOrMerge(const SoundEvent& raw, const Settings& settings, double now) {
     if (!eventVisible(settings, raw.cls, raw.ability)) return false;
     float rawProfileNorm = 0.0f;
     for (float v : raw.profile) rawProfileNorm += v * v;
+
+    SoundEvent* refresh = nullptr; // newest tier-2 candidate: same ongoing source
     for (auto& existing : snap_.events) {
         if (existing.cls != raw.cls) continue;
+
+        const float dAng = angleDelta(existing.angleDeg, raw.angleDeg);
+        const double age = now - existing.born;
+
+        // Tier 1: rapid re-detections of a single transient.
         if (raw.chainId != 0 && existing.chainId != raw.chainId) continue;
-        if (now - existing.born < static_cast<double>(settings.mergeMs) / 1000.0 &&
-            angleDelta(existing.angleDeg, raw.angleDeg) < 32.0f) {
+        if (age < static_cast<double>(settings.mergeMs) / 1000.0 && dAng < 32.0f) {
             existing.angleDeg = normDeg(existing.angleDeg * 0.6f + raw.angleDeg * 0.4f);
             existing.intensity = std::max(existing.intensity, raw.intensity);
             existing.loudnessDb = std::max(existing.loudnessDb, raw.loudnessDb);
@@ -613,7 +663,47 @@ bool Analyzer::spawnOrMerge(const SoundEvent& raw, const Settings& settings, dou
             existing.abilityEffect = existing.abilityEffect || raw.abilityEffect;
             return false;
         }
+
+        // Tier 2: the same ongoing source detected again (cadence / burst /
+        // sustain). One indicator slides with the source instead of reprinting.
+        if (!canRefreshInto(existing, raw)) continue;
+        if (age < refreshWindowFor(raw.cls) && dAng < refreshMaxAngleFor(raw.cls)) {
+            if (!refresh || existing.born > refresh->born) refresh = &existing;
+        }
     }
+    if (refresh) {
+        const float refreshDelta = angleDelta(refresh->angleDeg, raw.angleDeg);
+        if (refreshDelta > 25.0f) {
+            // A wide jump is a re-anchor (turn / moving source): take the fresh
+            // measurement as the target and let the rendered glide slide there
+            // smoothly, rather than blending and settling short of the bearing.
+            refresh->angleDeg = raw.angleDeg;
+        } else {
+            refresh->angleDeg = normDeg(refresh->angleDeg * 0.6f + raw.angleDeg * 0.4f);
+        }
+        refresh->intensity = std::max(refresh->intensity, raw.intensity);
+        refresh->loudnessDb = std::max(refresh->loudnessDb, raw.loudnessDb);
+        refresh->born = now;
+        refresh->cls = raw.cls;
+        if (rawProfileNorm > 1e-12f) {
+            for (int b = 0; b < kBandCount; ++b) {
+                refresh->profile[static_cast<size_t>(b)] =
+                    refresh->profile[static_cast<size_t>(b)] * 0.7f +
+                    raw.profile[static_cast<size_t>(b)] * 0.3f;
+            }
+        }
+        if (raw.cls == SoundClass::Ability) {
+            refresh->ability = raw.ability;
+            // A re-detected cast (new chain id for the same sustained source)
+            // moves the anchor onto the newest chain so later effect cues of
+            // that chain still find it.
+            if (raw.chainId != 0) refresh->chainId = raw.chainId;
+        }
+        refresh->castAnchor = refresh->castAnchor || raw.castAnchor;
+        refresh->abilityEffect = refresh->abilityEffect || raw.abilityEffect;
+        return false;
+    }
+
     SoundEvent added = raw;
     added.id = nextEventId_++;
     added.glideAngleDeg = added.angleDeg;
@@ -916,6 +1006,7 @@ void Analyzer::analyzeFrame(const float* interleaved, const Settings& settings, 
     float bestScore = 0.0f;
     for (int b = 0; b < kBandCount; ++b) {
         if (!settings.bandEnabled[b]) {
+            onsetFlux_[static_cast<size_t>(b)] = 0.0f;
             prevBandDb_[static_cast<size_t>(b)] = bandDb_[static_cast<size_t>(b)];
             continue;
         }
@@ -930,6 +1021,8 @@ void Analyzer::analyzeFrame(const float* interleaved, const Settings& settings, 
                 bestBand = b;
             }
         }
+        // Store flux for potential pending onset capture (before prevBandDb updates).
+        onsetFlux_[static_cast<size_t>(b)] = flux;
         prevBandDb_[static_cast<size_t>(b)] = db;
     }
 
@@ -941,11 +1034,25 @@ void Analyzer::analyzeFrame(const float* interleaved, const Settings& settings, 
         pendingOnset_.dirWeight += frameDirWeight;
     };
 
+    // Track the maximum positive flux each band sees during the pending window.
+    // onsetFlux_ still holds this hop's jump (prevBandDb_ has already been
+    // advanced above). An impulsive onset (gunshot crack) produces a huge
+    // positive jump; a sustained tone or music has modest flux.
+    auto accumulatePendingPeaks = [&]() {
+        if (!pendingOnset_.active) return;
+        for (int b = 0; b < kBandCount; ++b) {
+            pendingOnset_.peakFlux[static_cast<size_t>(b)] =
+                std::max(pendingOnset_.peakFlux[static_cast<size_t>(b)],
+                         onsetFlux_[static_cast<size_t>(b)]);
+        }
+    };
+
     // Advance a deferred onset before looking for a new one. Classification
     // uses this later frame, where the transient fills more of the window, and
     // the direction is accumulated across all frames the cue spans.
     if (pendingOnset_.active) {
         accumulatePendingDirection();
+        accumulatePendingPeaks();
         pendingOnset_.hopsLeft--;
         if (pendingOnset_.hopsLeft <= 0) {
             finalizePendingOnset(settings, now);
@@ -980,6 +1087,11 @@ void Analyzer::analyzeFrame(const float* interleaved, const Settings& settings, 
                 pendingOnset_.dirX = 0.0f;
                 pendingOnset_.dirY = 0.0f;
                 pendingOnset_.dirWeight = 0.0f;
+                // Capture the onset frame's flux (the jump from silence to signal),
+                // saved before prevBandDb was updated.
+                for (int b = 0; b < kBandCount; ++b) {
+                    pendingOnset_.peakFlux[static_cast<size_t>(b)] = std::max(0.0f, onsetFlux_[static_cast<size_t>(b)]);
+                }
                 accumulatePendingDirection();
             }
         } else {
@@ -1079,7 +1191,7 @@ Features Analyzer::frameFeatures() const {
 
 void Analyzer::finalizePendingOnset(const Settings& settings, double now) {
     SoundEvent e = pendingOnset_.event;
-    const Features f = frameFeatures();
+    Features f = frameFeatures();
     std::array<float, kBandCount> profile{};
     if (bandProfile(profile)) e.profile = profile;
 
@@ -1105,6 +1217,15 @@ void Analyzer::finalizePendingOnset(const Settings& settings, double now) {
     const bool afterGunshot = lastGunshotValid_ &&
         (now - lastGunshotTime_) * 1000.0 <= static_cast<double>(settings.impactSuppressMs) &&
         now >= lastGunshotTime_;
+    // Peak onset flux: the maximum positive frame-to-frame jump in the bands
+    // that carried the cue. Impulsive gunshots jump far in a single hop;
+    // sustained cues rise slowly.
+    float maxFlux = 0.0f;
+    for (int b = 0; b < kBandCount; ++b) {
+        if (pendingOnset_.peakFlux[static_cast<size_t>(b)] < 2.0f) continue;
+        maxFlux = std::max(maxFlux, pendingOnset_.peakFlux[static_cast<size_t>(b)]);
+    }
+    f.onsetFluxDb = maxFlux;
     const Classification cls = classifySound(f, settings.noiseGateDb, afterGunshot);
     e.cls = cls.cls;
     e.ability = cls.cls == SoundClass::Ability ? cls.ability : AbilityType::Generic;

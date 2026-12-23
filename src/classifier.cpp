@@ -30,6 +30,11 @@ constexpr AbilityProfile kProfiles[] = {
 
 constexpr float kMaxProfileDistance = 0.34f; // squared distance to accept a profile
 
+// Peak onset flux (dB in one hop) required before an impulsive cue may use the
+// widened heavy-weapon / distant-crack gunshot paths. Sustained or slowly
+// rising sounds stay below this and keep their softer classes.
+constexpr float kImpulsiveFluxDb = 14.0f;
+
 } // namespace
 
 AbilityType classifyAbilityProfile(const Features& f) {
@@ -58,16 +63,45 @@ Classification classifySound(const Features& f, float noiseGateDb, bool afterGun
         return out;
     }
 
-    // Muzzle report: low boom plus broadband crack, clearly above the gate,
-    // with enough energy on both ends of the spectrum.
-    if (f.lowRatio >= 0.22f && f.lowRatio <= 0.82f && f.highRatio >= 0.14f &&
-        f.centroid >= 1.6f && f.centroid <= 3.6f && f.peakDb >= noiseGateDb + 12.0f) {
+    // Bright, ringy pop (flash-like): mostly air with a tonal body. Never a
+    // powder crack, even when it is loud, broadband and impulsive (the real
+    // flash cue is all three); it falls through to Ability/Flash below.
+    const bool airyPop = f.airRatio >= 0.55f && f.flatness <= 0.60f;
+    const bool impulsive = f.onsetFluxDb >= kImpulsiveFluxDb;
+    const bool loud = f.peakDb >= noiseGateDb + 12.0f;
+
+    // Muzzle report, core case: low boom plus broadband crack, clearly above
+    // the gate, with enough energy on both ends of the spectrum.
+    if (loud && f.lowRatio >= 0.22f && f.lowRatio <= 0.82f && f.highRatio >= 0.14f &&
+        f.centroid >= 1.6f && f.centroid <= 3.6f) {
         out.cls = SoundClass::Gunshot;
         return out;
     }
 
-    // Footsteps: low thump with almost no high end.
-    if (f.centroid < 1.6f && f.lowRatio >= 0.55f) {
+    // Muzzle report, heavy weapon: a low-dominant boom with a centroid below
+    // the core window still carries a crack in the upper bands. Only an
+    // impulsive, loud hit qualifies; the same spectrum rising slowly is a soft
+    // low thump and stays a Footstep below.
+    if (impulsive && loud && f.centroid >= 0.5f && f.centroid < 1.6f &&
+        f.lowRatio >= 0.55f && f.lowRatio <= 0.95f &&
+        f.highRatio >= 0.05f && f.highRatio <= 0.45f) {
+        out.cls = SoundClass::Gunshot;
+        return out;
+    }
+
+    // Muzzle report, distant crack: a high, airy, noisy transient with only a
+    // trace of low end. Without the impulse test this lands in Reload/Ability;
+    // airy tonal pops (flash) and dry metallic clicks (reload) are excluded.
+    if (impulsive && loud && !airyPop && f.lowRatio >= 0.08f && f.lowRatio < 0.22f &&
+        f.centroid > 3.6f && f.centroid <= 4.6f && f.airRatio >= 0.40f &&
+        f.flatness >= 0.35f) {
+        out.cls = SoundClass::Gunshot;
+        return out;
+    }
+
+    // Footsteps: low thump with almost no high end. Expanded to catch the
+    // reverberant scuff of a step that lands just past the old centroid limit.
+    if (f.centroid < 1.9f && f.lowRatio >= 0.45f) {
         out.cls = SoundClass::Footstep;
         return out;
     }
